@@ -461,7 +461,7 @@ listener_deploy_template() (
   etc=$(printf '%s' "${LISTENER_ETC}" | sed 's/[\\&|]/\\&/g')
   user=$(printf '%s' "${user}" | sed 's/[\\&|]/\\&/g')
   sed -e "s|^EnvironmentFile=/etc/github-runner-listener/|EnvironmentFile=${etc}/|" \
-    -e "/^\(WorkingDirectory\|ExecStart\|ReadWritePaths\)=/s|=/opt/github-runner-listener/|=${prefix}/|" \
+    -e "/^\(WorkingDirectory\|ExecStart\|ReadWritePaths\|Environment=HOME\)=/s|=/opt/github-runner-listener/|=${prefix}/|" \
     -e "s|^User=ci-runner$|User=${user}|" \
     -e "s|^Group=ci-runner$|Group=${user}|" "${src}" > "${rendered}"
 
