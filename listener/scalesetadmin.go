@@ -123,6 +123,19 @@ func labelNames(labels []scaleset.Label) []string {
 	return names
 }
 
+// sameLabelsFold is sameLabels ignoring case, matching how GitHub routes.
+func sameLabelsFold(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !strings.EqualFold(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // sameLabels reports whether two label sets are identical, order included. The
 // order is part of it deliberately: the configuration is the source of truth,
 // and a live scale set that lists the same labels in another order is still a
@@ -254,9 +267,12 @@ func EnsureScaleSet(ctx context.Context, admin ScaleSetAdmin, rt RunnerType, gro
 // SyncScaleSetLabels rewrites the live labels of the type's scale set, in the
 // type's runner group, to the configured routing labels. It is how a routing
 // label is added to a set that already serves jobs (the cpu-cores-* labels of
-// ADR-0006) without deleting it: queued jobs keep their scale set, and a job
-// matches as long as its runs-on labels are a subset of the new ones. Current
-// labels issue no update; a missing scale set is an error, never a create.
+// ADR-0006) without deleting it. Labels are compared case-insensitively, as
+// GitHub capitalises system labels (Linux, X64). Current labels issue no
+// update; a missing scale set is an error, never a create. GitHub has been
+// seen to accept an update yet keep the labels the set was created with, so
+// the result is read back and an unchanged label set is an error that names
+// delete and create as the way to change them.
 func SyncScaleSetLabels(ctx context.Context, admin ScaleSetAdmin, rt RunnerType, groupFlag string) (ScaleSetResult, error) {
 	groupName, err := ResolveGroupName(rt, groupFlag)
 	if err != nil {
@@ -271,7 +287,7 @@ func SyncScaleSetLabels(ctx context.Context, admin ScaleSetAdmin, rt RunnerType,
 		return ScaleSetResult{}, fmt.Errorf("scale set %q does not exist in runner group %q: create it first", rt.ScaleSet, groupName)
 	}
 	live := labelNames(existing.Labels)
-	if sameLabels(live, labels) {
+	if sameLabelsFold(live, labels) {
 		return ScaleSetResult{Name: existing.Name, ID: existing.ID, Labels: live, LabelsMatch: true}, nil
 	}
 	want := make([]scaleset.Label, 0, len(labels))
@@ -283,6 +299,10 @@ func SyncScaleSetLabels(ctx context.Context, admin ScaleSetAdmin, rt RunnerType,
 	updated, err := admin.UpdateRunnerScaleSet(ctx, existing.ID, &next)
 	if err != nil {
 		return ScaleSetResult{}, fmt.Errorf("update labels of scale set %q in runner group %q: %w", rt.ScaleSet, groupName, err)
+	}
+	if got := labelNames(updated.Labels); !sameLabelsFold(got, labels) {
+		return ScaleSetResult{}, fmt.Errorf("GitHub kept the labels of scale set %q in runner group %q as [%s]: labels are fixed at creation, so stop the listener, run `scaleset-admin delete --yes`, then `scaleset-admin create`",
+			rt.ScaleSet, groupName, strings.Join(got, ", "))
 	}
 	return ScaleSetResult{
 		Name:        updated.Name,

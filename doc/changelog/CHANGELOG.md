@@ -13,8 +13,10 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   cores against `floor(nproc * (1 - reserve))` and starts a job only while
   they fit. No label costs 1 core, and `cpu-cores-all` runs alone. The cpu
   sample type now lists `cpu-cores-1`, `-2`, `-4`, `-8` and `-all`.
-- **`scaleset-admin sync-labels`** rewrites a live scale set's labels to the
-  config without deleting it.
+- **`scaleset-admin sync-labels`** tries to rewrite a live scale set's labels
+  to the config. GitHub keeps the labels a set was created with, so it reads
+  them back and fails, naming delete and create, when they did not change;
+  labels are compared case-insensitively.
 - **Fleet runbook.** `doc/runbook/FLEET.md` records the interim scale-set
   listener fleet as deployed on 2026-11-28 (hosts, runner groups, pinned
   images, the verified failover behaviour, smoke commands, the Docker GC
