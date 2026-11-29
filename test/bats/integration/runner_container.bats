@@ -526,17 +526,24 @@ no_vram_env_on_argv() { ! grep -q '^RUNNER_VRAM_' "${CAP}"; }
 
 @test "runner_container_run adds no RUNNER_VRAM_ flag when the budget is unset or empty (#185)" {
   make_cli docker
+  # CAP is append-only, so each invocation starts from an empty capture and
+  # must itself write a fresh argv (-s): an invocation that never reached the
+  # engine cannot pass on a previous run's capture.
+  : >"${CAP}"
   run runner_container_run "${RUNNER_DIR}" ENC my/image:tag
   [ "${status}" -eq 0 ]
   [ -s "${CAP}" ]
   no_vram_env_on_argv || return 1
+  : >"${CAP}"
   RUNNER_VRAM_GB='' RUNNER_VRAM_TOTAL_GB='' \
     run runner_container_run "${RUNNER_DIR}" ENC my/image:tag
   [ "${status}" -eq 0 ]
   [ -s "${CAP}" ]
   no_vram_env_on_argv || return 1
   # A total with no budget is not delivered either.
+  : >"${CAP}"
   RUNNER_VRAM_TOTAL_GB=32 run runner_container_run "${RUNNER_DIR}" ENC my/image:tag
   [ "${status}" -eq 0 ]
+  [ -s "${CAP}" ]
   no_vram_env_on_argv || return 1
 }
