@@ -21,12 +21,11 @@ const (
 )
 
 // HostResources is a single live reading of the host's free headroom per
-// resource (a fraction in [0,1]; 1.0 = fully free), plus Footprint: one heavy
-// job's share of the CPU (~1/nproc), the coarse global floor reactive admission
-// uses to predict a burst before loadavg catches up (#163).
+// resource (a fraction in [0,1]; 1.0 = fully free), plus Cores: the host's core
+// count, the unit jobs declare their CPU cost in (ADR-0006).
 type HostResources struct {
-	Free      map[Resource]float64
-	Footprint float64
+	Free  map[Resource]float64
+	Cores float64
 }
 
 // CommandHostProbe is the production HostProbe: it reads raw /proc figures from
@@ -96,7 +95,7 @@ func (p CommandHostProbe) Probe(ctx context.Context) (HostResources, error) {
 			ResourceCPU: clamp01(1 - vals["loadavg1"]/nproc),
 			ResourceMem: vals["mem_available_kb"] / memTotal,
 		},
-		Footprint: 1 / nproc,
+		Cores: nproc,
 	}, nil
 }
 
@@ -113,24 +112,63 @@ func (h HostResources) Binding() (Resource, float64) {
 	return res, free
 }
 
-// admits reports whether admitting ONE more job keeps every resource at or
-// above the reserve, counting the job being admitted. CPU is discounted by
-// (inFlight+1)*footprint because loadavg LAGS a burst (#163): jobs that just
-// started are not yet in the 1-minute average, so their load is predicted from
-// the in-flight count. Memory is instantaneous (a started job shows in the very
-// next MemAvailable) so it is checked raw.
-func admits(h HostResources, inFlight int, reserve float64) bool {
-	cpuOK := h.Free[ResourceCPU]-float64(inFlight+1)*h.Footprint >= reserve
-	memOK := h.Free[ResourceMem] >= reserve
-	return cpuOK && memOK
+// coresLabelPrefix starts the runs-on label a job declares its CPU cost with
+// (ADR-0006): cpu-cores-<N> or cpu-cores-all.
+const coresLabelPrefix = "cpu-cores-"
+
+// jobCores is the CPU cost, in cores, a job declares through its runs-on
+// labels. No declaration (or an unreadable one) costs 1 core; "all" and any N
+// above the budget cost the whole budget; several declarations take the
+// largest. Labels match case-insensitively, as GitHub routes them.
+func jobCores(labels []string, budget int) int {
+	cost := 0
+	for _, label := range labels {
+		v, ok := strings.CutPrefix(strings.ToLower(label), coresLabelPrefix)
+		if !ok {
+			continue
+		}
+		n := budget
+		if v != "all" {
+			parsed, err := strconv.Atoi(v)
+			if err != nil || parsed < 1 {
+				continue
+			}
+			n = min(parsed, budget)
+		}
+		cost = max(cost, n)
+	}
+	if cost == 0 {
+		return 1
+	}
+	return cost
 }
 
-// admitCount returns how many ADDITIONAL jobs can be admitted now without any
-// resource crossing the reserve, clamped to ceiling. It walks up from the
-// current in-flight count so the coarse CPU footprint compounds per job.
-func admitCount(h HostResources, inFlight int, reserve float64, ceiling int) int {
+// coreBudget is how many cores jobs may declare at once: the host's cores less
+// the reserve, floored, and never below one so a small host still runs a job.
+func coreBudget(h HostResources, reserve float64) int {
+	return max(1, int(math.Floor(h.Cores*(1-reserve)+1e-9)))
+}
+
+// admits reports whether a job costing cost cores may start beside the cores
+// already committed to running jobs. The declared cores must fit the budget;
+// CPU free from loadavg must still keep the reserve, which catches load the
+// listener did not start and jobs that use more than they declare; memory must
+// keep the reserve. Committed cores are counted at dispatch, so a burst is
+// charged at once instead of waiting for loadavg to catch up (#163).
+func admits(h HostResources, committed, cost int, reserve float64) bool {
+	fits := committed+cost <= coreBudget(h, reserve)
+	cpuOK := h.Free[ResourceCPU] >= reserve
+	memOK := h.Free[ResourceMem] >= reserve
+	return fits && cpuOK && memOK
+}
+
+// admitCount returns how many ADDITIONAL one-core jobs fit now, clamped to
+// ceiling. A job's declared size is only known once GitHub assigns it, so the
+// capacity advertised ahead of that assumes the default cost; a larger job
+// waits in admitOne until its cores fit.
+func admitCount(h HostResources, committed int, reserve float64, ceiling int) int {
 	n := 0
-	for n < ceiling && admits(h, inFlight+n, reserve) {
+	for n < ceiling && admits(h, committed+n, 1, reserve) {
 		n++
 	}
 	return n
