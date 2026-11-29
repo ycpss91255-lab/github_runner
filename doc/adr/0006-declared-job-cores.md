@@ -44,7 +44,9 @@ charges that declaration against a per-host core budget.**
   label means recreating each host's set while it is idle.
 - **Capacity.** The capacity advertised before GitHub assigns a job assumes the
   default cost of 1, because a job's labels are known only once it is assigned.
-  A larger job then waits in `admitOne` on the host it was assigned to.
+  A larger job then waits in `admitOne` on the host it was assigned to. The
+  default size is clamped to the host budgets like any other, so a host whose
+  RAM budget is under 4 GB still advertises one slot (#177).
 
 Everything else in ADR-0005 stands: `reserve` is the only host knob, the
 settle window, the internal safety ceiling, fail-safe probing, and Go deciding

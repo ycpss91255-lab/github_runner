@@ -468,7 +468,7 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 		if ctx.Err() != nil {
 			return nil
 		}
-		// The cores the next job declares (ADR-0006). A spare runner with no
+		// The size the next job declares (ADR-0006). A spare runner with no
 		// assignment yet runs whatever GitHub hands it, so it costs the default.
 		var labels []string
 		if len(pending) > 0 {
@@ -478,10 +478,6 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 		// Wait for local reserve headroom before starting each runner.
 		if l.probe != nil && !l.admitOne(ctx, cost) {
 			return nil
-		}
-		var charged jobSize
-		if l.probe != nil {
-			charged = l.charge(cost)
 		}
 		// Acquire a worker slot (back-pressure when the pool is full). Honour
 		// cancellation so shutdown does not block forever waiting for a slot.
@@ -493,6 +489,11 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 		if ctx.Err() != nil {
 			<-l.sem
 			return nil
+		}
+
+		var charged jobSize
+		if l.probe != nil {
+			charged = l.charge(cost)
 		}
 
 		var job scaleset.JobAssigned
@@ -550,8 +551,8 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 		go func(req assignedRequest, hasAssignment bool, charged jobSize) {
 			defer l.wg.Done()
 			defer l.inFlight.Add(-1)
-			defer l.release(charged)
 			defer func() { <-l.sem }()
+			defer l.release(charged)
 			if hasAssignment {
 				defer l.releaseAssignment(req.rawJobID)
 			}
@@ -788,18 +789,23 @@ func (l *Listener) startReaper(ctx context.Context) (stop func()) {
 // computed purely from local occupancy -- never the server's TotalAssignedJobs.
 func (l *Listener) capacityFor(inFlight int) int {
 	if l.probe != nil {
-		h, err := l.probe.Probe(context.Background())
-		if err != nil {
-			return 1
-		}
-		l.last.Store(&h)
-		return admitCount(h, l.committedSize(), l.reserve, l.bound)
+		return l.reactiveCapacity(context.Background())
 	}
 	spare := l.bound - inFlight
 	if spare < 0 {
 		return 0
 	}
 	return spare
+}
+
+// reactiveCapacity estimates how many more default jobs can fit.
+func (l *Listener) reactiveCapacity(ctx context.Context) int {
+	h, err := l.probe.Probe(ctx)
+	if err != nil {
+		return 1
+	}
+	l.last.Store(&h)
+	return admitCount(h, l.committedSize(), l.reserve, l.bound)
 }
 
 // admitOne is the per-job reactive gate (#163): it blocks until admitting one
@@ -828,29 +834,26 @@ func (l *Listener) admitOne(ctx context.Context, cost jobSize) bool {
 
 // charge commits an admitted job's declared size, clamped to the latest
 // probe's budgets so a whole-host declaration holds exactly the whole budget,
-// and returns the amount to release when the job exits. Before any probe has
-// succeeded the budgets are unknown, and an oversized cost falls back to the
-// pool ceiling in cores and defaultGBPerCore per core.
+// and returns the amount to release when the job exits. If no probe has
+// succeeded, retain the declared cost so the job is fully accounted for once
+// probing recovers.
 func (l *Listener) charge(cost jobSize) jobSize {
-	var charged jobSize
+	charged := cost
 	if h := l.last.Load(); h != nil {
 		charged = clampSize(*h, cost, l.reserve)
-	} else {
-		cores := min(cost.cores, l.bound)
-		charged = jobSize{cores: cores, gb: min(cost.gb, cores*defaultGBPerCore)}
 	}
-	l.committedCores.Add(int64(charged.cores))
-	l.committedGB.Add(int64(charged.gb))
+	l.committedCores.Add(charged.cores)
+	l.committedGB.Add(charged.gb)
 	return charged
 }
 
 // release returns a job's charged size when it exits or fails to start.
 func (l *Listener) release(charged jobSize) {
-	l.committedCores.Add(-int64(charged.cores))
-	l.committedGB.Add(-int64(charged.gb))
+	l.committedCores.Add(-charged.cores)
+	l.committedGB.Add(-charged.gb)
 }
 
 // committedSize is the total size committed to running jobs.
 func (l *Listener) committedSize() jobSize {
-	return jobSize{cores: int(l.committedCores.Load()), gb: int(l.committedGB.Load())}
+	return jobSize{cores: l.committedCores.Load(), gb: l.committedGB.Load()}
 }

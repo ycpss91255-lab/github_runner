@@ -40,7 +40,7 @@ type HostResources struct {
 //	mem_total_kb 8192000
 //
 // From these Go derives CPU free = 1 - loadavg1/nproc (clamped to [0,1]),
-// memory free = mem_available/mem_total, and Footprint = 1/nproc.
+// memory free = mem_available/mem_total, and total memory in GiB.
 type CommandHostProbe struct {
 	// Name is the probe command; there is no default (wired to host-probe.sh).
 	Name string
@@ -128,7 +128,7 @@ const (
 
 // jobSize is a job's declared cost: cores and GiB.
 type jobSize struct {
-	cores, gb int
+	cores, gb int64
 }
 
 // defaultJob is the size of a job that declares nothing, and the size the
@@ -141,7 +141,7 @@ func (s jobSize) plus(o jobSize) jobSize {
 }
 
 // times is the size of n jobs of this size.
-func (s jobSize) times(n int) jobSize {
+func (s jobSize) times(n int64) jobSize {
 	return jobSize{cores: n * s.cores, gb: n * s.gb}
 }
 
@@ -182,14 +182,17 @@ func jobRAM(labels []string, cores, budget int) int {
 	if n, ok := declared(labels, ramLabelPrefix, budget); ok {
 		return n
 	}
-	return min(cores*defaultGBPerCore, budget)
+	if cores > budget/defaultGBPerCore {
+		return budget
+	}
+	return cores * defaultGBPerCore
 }
 
 // jobSizeOf is the size a job's labels declare, before any host budget
 // applies: admitOne and charge clamp it to the host once a probe is known.
 func jobSizeOf(labels []string) jobSize {
 	cores := jobCores(labels, math.MaxInt32)
-	return jobSize{cores: cores, gb: jobRAM(labels, cores, math.MaxInt32)}
+	return jobSize{cores: int64(cores), gb: int64(jobRAM(labels, cores, math.MaxInt32))}
 }
 
 // coreBudget is how many cores jobs may declare at once: the host's cores less
@@ -207,8 +210,8 @@ func memBudget(h HostResources, reserve float64) int {
 // more than the host has holds exactly the whole budget and runs alone.
 func clampSize(h HostResources, size jobSize, reserve float64) jobSize {
 	return jobSize{
-		cores: min(size.cores, coreBudget(h, reserve)),
-		gb:    min(size.gb, memBudget(h, reserve)),
+		cores: min(size.cores, int64(coreBudget(h, reserve))),
+		gb:    min(size.gb, int64(memBudget(h, reserve))),
 	}
 }
 
@@ -220,7 +223,7 @@ func clampSize(h HostResources, size jobSize, reserve float64) jobSize {
 // waiting for loadavg to catch up (#163).
 func admits(h HostResources, committed, cost jobSize, reserve float64) bool {
 	total := committed.plus(cost)
-	fits := total.cores <= coreBudget(h, reserve) && total.gb <= memBudget(h, reserve)
+	fits := total.cores <= int64(coreBudget(h, reserve)) && total.gb <= int64(memBudget(h, reserve))
 	cpuOK := h.Free[ResourceCPU] >= reserve
 	memOK := h.Free[ResourceMem] >= reserve
 	return fits && cpuOK && memOK
@@ -231,8 +234,9 @@ func admits(h HostResources, committed, cost jobSize, reserve float64) bool {
 // capacity advertised ahead of that assumes defaultJob; a larger job waits in
 // admitOne until it fits.
 func admitCount(h HostResources, committed jobSize, reserve float64, ceiling int) int {
+	cost := clampSize(h, defaultJob, reserve)
 	n := 0
-	for n < ceiling && admits(h, committed.plus(defaultJob.times(n)), defaultJob, reserve) {
+	for n < ceiling && admits(h, committed.plus(cost.times(int64(n))), cost, reserve) {
 		n++
 	}
 	return n

@@ -209,6 +209,16 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Declared job sizes are charged and released exactly once** (#177): a
+  job cancelled while waiting for a worker slot no longer leaves its cores
+  and GB committed; a job admitted before the first successful host probe
+  keeps its declared size (a `ram-gb-32` job was charged as 4 GB); a
+  `cpu-cores-all` default RAM no longer overflows on 32-bit builds; and the
+  capacity snapshot clamps the 1 core / 4 GB default to the host, so a host
+  with a RAM budget under 4 GB reports one slot instead of zero.
+- **`scaleset-admin sync-labels` reads the stored labels back** (#177)
+  instead of trusting the update response, and reports replacing an empty
+  label list as an update.
 - **Listener pulls no longer fail on hosts with docker-credential-pass**:
   `scaleset-listener@.service` sets `HOME` to the instance's runner home.
   Under `ProtectHome` the docker CLI could not reach the credential store, so

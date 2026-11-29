@@ -279,7 +279,7 @@ func SyncScaleSetLabels(ctx context.Context, admin ScaleSetAdmin, rt RunnerType,
 		return ScaleSetResult{}, err
 	}
 	labels := RoutingLabels(rt)
-	_, existing, err := lookupInGroup(ctx, admin, rt.ScaleSet, groupName)
+	group, existing, err := lookupInGroup(ctx, admin, rt.ScaleSet, groupName)
 	if err != nil {
 		return ScaleSetResult{}, err
 	}
@@ -296,20 +296,27 @@ func SyncScaleSetLabels(ctx context.Context, admin ScaleSetAdmin, rt RunnerType,
 	}
 	next := *existing
 	next.Labels = want
-	updated, err := admin.UpdateRunnerScaleSet(ctx, existing.ID, &next)
-	if err != nil {
+	if _, err := admin.UpdateRunnerScaleSet(ctx, existing.ID, &next); err != nil {
 		return ScaleSetResult{}, fmt.Errorf("update labels of scale set %q in runner group %q: %w", rt.ScaleSet, groupName, err)
 	}
-	if got := labelNames(updated.Labels); !sameLabelsFold(got, labels) {
+	updated, err := admin.GetRunnerScaleSet(ctx, group.ID, rt.ScaleSet)
+	if err != nil {
+		return ScaleSetResult{}, fmt.Errorf("read back labels of scale set %q in runner group %q: %w", rt.ScaleSet, groupName, err)
+	}
+	if updated == nil || updated.ID != existing.ID {
+		return ScaleSetResult{}, fmt.Errorf("scale set %q in runner group %q disappeared or was replaced during label sync", rt.ScaleSet, groupName)
+	}
+	got := labelNames(updated.Labels)
+	if !sameLabelsFold(got, labels) {
 		return ScaleSetResult{}, fmt.Errorf("GitHub kept the labels of scale set %q in runner group %q as [%s]: labels are fixed at creation, so stop the listener, run `scaleset-admin delete --yes`, then `scaleset-admin create`",
 			rt.ScaleSet, groupName, strings.Join(got, ", "))
 	}
 	return ScaleSetResult{
 		Name:        updated.Name,
 		ID:          updated.ID,
-		Labels:      labelNames(updated.Labels),
+		Labels:      got,
 		LabelsMatch: true,
-		LiveLabels:  live,
+		LiveLabels:  live, // Non-nil even if the replaced set of labels was empty.
 	}, nil
 }
 
