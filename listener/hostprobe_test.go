@@ -19,9 +19,9 @@ func (s stubProbe) Probe(context.Context) (HostResources, error) { return s.res,
 
 // CommandHostProbe reads raw /proc figures from a thin shell-out (key value
 // lines) and computes the free-headroom fractions in Go (ADR-0003): CPU free =
-// 1 - loadavg1/nproc, memory free = mem_available/mem_total, and one heavy
-// job's CPU footprint = 1/nproc. Worked from independent literals: load 2.0 on
-// 8 cores -> 0.75 free; 4096000/8192000 KiB -> 0.5 free; 1/8 -> 0.125.
+// 1 - loadavg1/nproc, memory free = mem_available/mem_total, and the host's
+// core count (the unit jobs declare their cost in). Worked from independent
+// literals: load 2.0 on 8 cores -> 0.75 free; 4096000/8192000 KiB -> 0.5 free.
 func TestCommandHostProbeParsesProcValues(t *testing.T) {
 	stub := writeExec(t, "#!/usr/bin/env bash\nprintf 'loadavg1 2.0\\nnproc 8\\nmem_available_kb 4096000\\nmem_total_kb 8192000\\n'\n")
 	p := CommandHostProbe{Name: stub, Args: []string{}}
@@ -35,8 +35,8 @@ func TestCommandHostProbeParsesProcValues(t *testing.T) {
 	if got := h.Free[ResourceMem]; !approxEqual(got, 0.5) {
 		t.Errorf("Free[mem] = %v, want 0.5 (4096000/8192000)", got)
 	}
-	if !approxEqual(h.Footprint, 0.125) {
-		t.Errorf("Footprint = %v, want 0.125 (1/8)", h.Footprint)
+	if !approxEqual(h.Cores, 8) {
+		t.Errorf("Cores = %v, want 8 (nproc)", h.Cores)
 	}
 }
 
@@ -70,46 +70,98 @@ func TestCommandHostProbeErrorsOnMissingOrMalformed(t *testing.T) {
 	}
 }
 
-// admits gates each resource independently against the reserve. CPU is
-// discounted by (inFlight+1)*footprint because loadavg lags a burst; memory is
-// checked raw. On an 8-core host (footprint 0.125) at reserve 0.10, admitting
-// the k-th extra job keeps CPU free = 1 - (k+1)*0.125, so it holds through
-// inFlight 6 (0.125 free) and refuses at 7 (0.0 free).
-func TestAdmitsGatesEachResource(t *testing.T) {
-	full := HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Footprint: 0.125}
-	memTight := HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 0.05}, Footprint: 0.125}
+// A job declares its CPU cost in cores with one runs-on label (ADR-0006):
+// cpu-cores-<N> or cpu-cores-all. No label (or an unreadable one) costs 1 core,
+// "all" and any N above the budget cost the whole budget, and several labels
+// take the largest. GitHub labels are case-insensitive, so the match is too.
+func TestJobCoresFromLabels(t *testing.T) {
+	const budget = 7
 	cases := []struct {
-		name     string
-		h        HostResources
-		inFlight int
-		reserve  float64
-		want     bool
+		name   string
+		labels []string
+		want   int
 	}{
-		{"abundant admits", full, 0, 0.10, true},
-		{"cpu just under the line admits", full, 6, 0.10, true},
-		{"cpu at the line refuses", full, 7, 0.10, false},
-		{"memory binding refuses despite free cpu", memTight, 0, 0.10, false},
+		{"no label costs one core", []string{"self-hosted", "linux", "x64", "cpu"}, 1},
+		{"declared count", []string{"self-hosted", "cpu", "cpu-cores-4"}, 4},
+		{"case-insensitive", []string{"CPU-Cores-2"}, 2},
+		{"all takes the budget", []string{"cpu-cores-all"}, budget},
+		{"above the budget clamps", []string{"cpu-cores-64"}, budget},
+		{"zero is ignored", []string{"cpu-cores-0"}, 1},
+		{"garbage is ignored", []string{"cpu-cores-four", "cpu-cores-", "cpu-cores-2x"}, 1},
+		{"largest declaration wins", []string{"cpu-cores-2", "cpu-cores-4"}, 4},
 	}
 	for _, c := range cases {
-		if got := admits(c.h, c.inFlight, c.reserve); got != c.want {
-			t.Errorf("%s: admits(inFlight=%d) = %v, want %v", c.name, c.inFlight, got, c.want)
+		if got := jobCores(c.labels, budget); got != c.want {
+			t.Errorf("%s: jobCores(%v) = %d, want %d", c.name, c.labels, got, c.want)
 		}
 	}
 }
 
-// admitCount reports how many MORE jobs fit: it walks up from the current
-// in-flight count until the next job would cross the reserve, clamped to the
-// ceiling.
-func TestAdmitCountStopsAtReserveAndCeiling(t *testing.T) {
-	full := HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Footprint: 0.125}
+// The core budget is the share of the host the reserve leaves to jobs, floored
+// to whole cores and never below one, so a tiny host still runs a job.
+func TestCoreBudget(t *testing.T) {
+	cases := []struct {
+		cores, reserve float64
+		want           int
+	}{
+		{8, 0.10, 7},   // cyc-nuc: 7.2 -> 7
+		{28, 0.30, 19}, // ada2000 cpu type: 19.6 -> 19
+		{32, 0.10, 28}, // kai: 28.8 -> 28
+		{1, 0.10, 1},   // floor 0.9 -> clamped to 1
+	}
+	for _, c := range cases {
+		h := HostResources{Cores: c.cores}
+		if got := coreBudget(h, c.reserve); got != c.want {
+			t.Errorf("coreBudget(cores=%v, reserve=%v) = %d, want %d", c.cores, c.reserve, got, c.want)
+		}
+	}
+}
+
+// admits charges the declared cores against the budget: a job is admitted only
+// while the cores already committed plus its own fit, CPU from loadavg keeps
+// the reserve (load the listener did not start, and undeclared heavy jobs), and
+// memory keeps the reserve. On an 8-core host at reserve 0.10 the budget is 7.
+func TestAdmitsChargesDeclaredCores(t *testing.T) {
+	full := HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8}
+	busy := HostResources{Free: map[Resource]float64{ResourceCPU: 0.05, ResourceMem: 1.0}, Cores: 8}
+	memTight := HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 0.05}, Cores: 8}
+	cases := []struct {
+		name            string
+		h               HostResources
+		committed, cost int
+		want            bool
+	}{
+		{"idle host takes a whole-budget job", full, 0, 7, true},
+		{"one-core jobs fill the budget", full, 6, 1, true},
+		{"budget full refuses", full, 7, 1, false},
+		{"a big job waits for room", full, 4, 4, false},
+		{"anything waits behind a whole-budget job", full, 7, 1, false},
+		{"loadavg over the line refuses", busy, 0, 1, false},
+		{"memory binding refuses", memTight, 0, 1, false},
+	}
+	for _, c := range cases {
+		if got := admits(c.h, c.committed, c.cost, 0.10); got != c.want {
+			t.Errorf("%s: admits(committed=%d, cost=%d) = %v, want %v", c.name, c.committed, c.cost, got, c.want)
+		}
+	}
+}
+
+// admitCount reports how many MORE one-core jobs fit (the size of a job GitHub
+// has not assigned yet is unknown, so capacity assumes the default cost),
+// clamped to the ceiling.
+func TestAdmitCountStopsAtBudgetAndCeiling(t *testing.T) {
+	full := HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8}
 	if got := admitCount(full, 0, 0.10, 100); got != 7 {
-		t.Errorf("admitCount abundant = %d, want 7", got)
+		t.Errorf("admitCount idle = %d, want 7", got)
 	}
 	if got := admitCount(full, 0, 0.10, 3); got != 3 {
 		t.Errorf("admitCount clamped to ceiling = %d, want 3", got)
 	}
+	if got := admitCount(full, 6, 0.10, 100); got != 1 {
+		t.Errorf("admitCount one core left = %d, want 1", got)
+	}
 	if got := admitCount(full, 7, 0.10, 100); got != 0 {
-		t.Errorf("admitCount already at the line = %d, want 0", got)
+		t.Errorf("admitCount budget full = %d, want 0", got)
 	}
 }
 
