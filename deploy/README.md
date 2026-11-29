@@ -604,9 +604,9 @@ runner_types:
 An omitted `runner_group` means `Default`, so an existing single-group install
 keeps working unchanged.
 
-The fleet currently deployed this way (hosts, groups, images, smoke commands,
-open items and a restore log of every host change) is recorded in the
-[fleet runbook](../doc/runbook/FLEET.md).
+The operator keeps the record of the fleet deployed this way (hosts, groups,
+images and a restore log of every host change) outside the repository,
+because it names hosts and accounts.
 
 ## 4. Install, enable & start the legacy unit by hand
 
