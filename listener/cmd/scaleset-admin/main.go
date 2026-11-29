@@ -21,6 +21,7 @@
 //
 //	scaleset-admin create [--config <path>] [--type <name>] [--group <name>] [--dry-run]
 //	scaleset-admin delete [--config <path>] [--type <name>] [--group <name>] (--yes | --dry-run)
+//	scaleset-admin sync-labels [--config <path>] [--type <name>] [--group <name>] [--dry-run]
 //	scaleset-admin show   [--config <path>] [--type <name>]
 //
 // RUNNER GROUPS. A scale set name is unique only within a runner group, and the
@@ -48,9 +49,12 @@ import (
 const usage = `usage:
   scaleset-admin create [--config <path>] [--type <name>] [--group <name>] [--dry-run]
   scaleset-admin delete [--config <path>] [--type <name>] [--group <name>] (--yes | --dry-run)
+  scaleset-admin sync-labels [--config <path>] [--type <name>] [--group <name>] [--dry-run]
   scaleset-admin show   [--config <path>] [--type <name>]
 
-Create or delete the GitHub runner scale set a runner type binds to. The scale
+Create or delete the GitHub runner scale set a runner type binds to.
+sync-labels rewrites an existing scale set's labels to the configured ones
+(for example to add the cpu-cores-* labels) without deleting it. The scale
 set NAME and its routing LABELS both come from the runner-type config; there is
 deliberately no way to pass either as a flag.
 
@@ -97,16 +101,16 @@ type options struct {
 // the surface reads as a verb on a noun, matching the shell scripts.
 func parseArgs(args []string) (options, error) {
 	if len(args) == 0 {
-		return options{}, fmt.Errorf("a subcommand is required (create, delete or show)")
+		return options{}, fmt.Errorf("a subcommand is required (create, delete, sync-labels or show)")
 	}
 	opts := options{verb: args[0]}
 	switch opts.verb {
-	case "create", "delete", "show":
+	case "create", "delete", "sync-labels", "show":
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 		os.Exit(0)
 	default:
-		return options{}, fmt.Errorf("unknown subcommand %q (want create, delete or show)", opts.verb)
+		return options{}, fmt.Errorf("unknown subcommand %q (want create, delete, sync-labels or show)", opts.verb)
 	}
 
 	fs := flag.NewFlagSet("scaleset-admin "+opts.verb, flag.ContinueOnError)
@@ -165,8 +169,25 @@ func runCreate(ctx context.Context, admin listener.ScaleSetAdmin, rt listener.Ru
 			fmt.Fprintf(os.Stderr, "WARNING: its live labels [%s] do NOT match the configured [%s].\n",
 				strings.Join(res.LiveLabels, ", "), strings.Join(listener.RoutingLabels(rt), ", "))
 			fmt.Fprintf(os.Stderr, "         Workflows route on the LIVE labels. Either fix the config to match, or\n")
-			fmt.Fprintf(os.Stderr, "         delete and recreate the scale set.\n")
+			fmt.Fprintf(os.Stderr, "         run `scaleset-admin sync-labels` to rewrite them to the config.\n")
 		}
+	}
+	printRunsOn(res.Labels)
+	return nil
+}
+
+// runSyncLabels rewrites the scale set's live labels to the config and reports
+// what it replaced, then prints the runs-on line for the new labels.
+func runSyncLabels(ctx context.Context, admin listener.ScaleSetAdmin, rt listener.RunnerType, group string) error {
+	res, err := listener.SyncScaleSetLabels(ctx, admin, rt, group)
+	if err != nil {
+		return err
+	}
+	if len(res.LiveLabels) == 0 {
+		fmt.Printf("scale set %q (id=%d) labels already match the config; nothing changed\n", res.Name, res.ID)
+	} else {
+		fmt.Printf("scale set %q (id=%d) labels updated\n  was: %s\n  now: %s\n", res.Name, res.ID,
+			strings.Join(res.LiveLabels, ", "), strings.Join(res.Labels, ", "))
 	}
 	printRunsOn(res.Labels)
 	return nil
@@ -246,6 +267,13 @@ func main() {
 		fmt.Printf("  Runner group:   %s   (same-named sets in other groups are untouched)\n", group)
 		fmt.Println("  Action:         DELETE it from GitHub")
 		fmt.Println("  Consequence:    workflows targeting its labels stop being served")
+	case "sync-labels":
+		fmt.Printf("Plan (GitHub side):\n")
+		fmt.Printf("  Runner type:    %s\n", rt.Name)
+		fmt.Printf("  Scale set:      %s\n", rt.ScaleSet)
+		fmt.Printf("  Runner group:   %s\n", group)
+		fmt.Printf("  Routing labels: %s   (written over the live labels)\n", strings.Join(labels, ", "))
+		fmt.Println("  Action:         update the labels if they differ; never create or delete")
 	}
 	fmt.Println()
 
@@ -269,6 +297,8 @@ func main() {
 		err = runCreate(ctx, admin, rt, opts.group)
 	case "delete":
 		err = runDelete(ctx, admin, rt, opts.group)
+	case "sync-labels":
+		err = runSyncLabels(ctx, admin, rt, opts.group)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "scaleset-admin: %v\n", err)
