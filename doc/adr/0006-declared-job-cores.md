@@ -39,8 +39,9 @@ charges that declaration against a per-host core budget.**
   `(inFlight+1) * 1/nproc` discount of ADR-0005.
 - **Routing.** A job's runs-on labels must be a subset of the scale set's, so
   every cpu scale set carries `cpu-cores-1`, `cpu-cores-2`, `cpu-cores-4`,
-  `cpu-cores-8` and `cpu-cores-all` in `runner-types.yaml`. `scaleset-admin
-  sync-labels` rewrites a live scale set's labels without deleting it.
+  `cpu-cores-8` and `cpu-cores-all` in `runner-types.yaml`. GitHub fixes a
+  scale set's labels at creation (an update is accepted but ignored), so a new
+  label means recreating each host's set while it is idle.
 - **Capacity.** The capacity advertised before GitHub assigns a job assumes the
   default cost of 1, because a job's labels are known only once it is assigned.
   A larger job then waits in `admitOne` on the host it was assigned to.
@@ -72,8 +73,8 @@ while bash reads `/proc`.
 - Head-of-line: within one batch a large job that does not fit parks the
   smaller jobs behind it until it starts.
 - The label set on every cpu scale set is part of the routing contract. A new
-  `cpu-cores-<N>` value needs adding to `runner-types.yaml` and a
-  `sync-labels` on each host before workflows use it.
+  `cpu-cores-<N>` value needs adding to `runner-types.yaml` and each host's
+  scale set recreated before workflows use it.
 
 ## References
 
