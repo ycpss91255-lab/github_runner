@@ -231,7 +231,7 @@ teardown() { rm -rf "${WORK}" "${STUB}"; }
   done
 }
 
-@test "provision-job.sh removes the JIT credential env file when it is terminated mid-job" {
+@test "provision-job.sh removes the JIT credential and VRAM sample files when terminated mid-job" {
   # A listener restart sends SIGTERM while the container is still running. The
   # RETURN trap inside the container seam never fires on that path, so the
   # script's own EXIT trap must remove the 0600 credential env file.
@@ -244,14 +244,17 @@ echo \$\$ > "${STARTED}"
 exec sleep 30
 EOF
   chmod +x "${STUB}/docker"
-  "${SCRIPT}" job-term "$(jit_file ENC)" img >/dev/null 2>&1 &
+  make_nvidia_smi 0
+  RUNNER_GPU=0 RUNNER_VRAM_GB=4 "${SCRIPT}" job-term "$(jit_file ENC)" img >/dev/null 2>&1 &
   pid=$!
   for _ in $(seq 1 100); do [ -s "${STARTED}" ] && break; sleep 0.1; done
   [ -s "${STARTED}" ]
   [ -s "${STARTED}.env" ]   # the env file existed while the job ran
+  grep -qx 0 "${RUNNER_WORK_ROOT}"/jit-job-term.*.vram.*
   kill -TERM "${pid}"
   wait "${pid}" || :
   kill "$(cat "${STARTED}")" 2>/dev/null || :
+  [ -z "$(find "${RUNNER_WORK_ROOT}" -name '*.vram.*' -print)" ]
   run bash -c "ls '${RUNNER_WORK_ROOT}'/*.jitconfig.env 2>/dev/null | wc -l"
   [ "${output}" = "0" ]
 }
@@ -546,4 +549,119 @@ assert_invalid_workdir() {
   [ "${status}" -eq 0 ]
   [ "$(stat -c %a -- "${RUNNER_WORK_ROOT}")" = 700 ]
   [ ! -e "${RUNNER_JOB_WORKDIR}" ]
+}
+
+# --- #180 peak VRAM in the ledger -------------------------------------------
+# A job pinned to a GPU records that GPU's index, the VRAM it was charged, and the
+# peak VRAM in use on that GPU while it ran. The peak is for the WHOLE GPU (a
+# per-job figure is not attributable: Vulkan/graphics contexts such as
+# Isaac/Kit do not show in --query-compute-apps). nvidia-smi is a PATH stub.
+
+make_nvidia_smi() {
+  cat >"${STUB}/nvidia-smi" <<EOF2
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >> "${WORK}/nvidia-smi.args"
+printf '%s\n' "${1}"
+exit ${2:-0}
+EOF2
+  chmod +x "${STUB}/nvidia-smi"
+}
+
+@test "provision-job.sh records the GPU, charged VRAM and GPU peak VRAM in the ledger (#180)" {
+  make_nvidia_smi 4096
+  jf=$(jit_file ENC)
+  RUNNER_GPU=1 RUNNER_VRAM_GB=8 run "${SCRIPT}" job-vram "${jf}" img
+  [ "${status}" -eq 0 ]
+  grep -q 'job_id=job-vram' "${RUNNER_HISTORY_LEDGER}"
+  grep -q 'gpu_index=1' "${RUNNER_HISTORY_LEDGER}"
+  grep -q 'vram_charged_gb=8' "${RUNNER_HISTORY_LEDGER}"
+  grep -q 'gpu_used_peak_mib=4096' "${RUNNER_HISTORY_LEDGER}"
+  # The sampler reads the chosen GPU only.
+  grep -qxF -- '--query-gpu=memory.used' "${WORK}/nvidia-smi.args"
+  grep -A1 -xF -- '-i' "${WORK}/nvidia-smi.args" | grep -qxF -- '1'
+}
+
+@test "provision-job.sh records no GPU fields and never runs nvidia-smi for a CPU job (#180)" {
+  make_nvidia_smi 4096
+  jf=$(jit_file ENC)
+  RUNNER_GPU='' run "${SCRIPT}" job-cpu "${jf}" img
+  [ "${status}" -eq 0 ]
+  grep -q 'job_id=job-cpu' "${RUNNER_HISTORY_LEDGER}"
+  ! grep -q 'gpu_index=' "${RUNNER_HISTORY_LEDGER}" || return 1
+  ! grep -q 'gpu_used_peak_mib=' "${RUNNER_HISTORY_LEDGER}" || return 1
+  [ ! -e "${WORK}/nvidia-smi.args" ]
+}
+
+@test "provision-job.sh still runs and records the job when the VRAM sampler fails (#180)" {
+  make_nvidia_smi 'NVIDIA-SMI has failed' 9
+  jf=$(jit_file ENC)
+  RUNNER_GPU=0 RUNNER_VRAM_GB=4 run "${SCRIPT}" job-nosmi "${jf}" img
+  [ "${status}" -eq 0 ]
+  grep -q 'job_id=job-nosmi' "${RUNNER_HISTORY_LEDGER}"
+  grep -q 'gpu_index=0' "${RUNNER_HISTORY_LEDGER}"
+  grep -q $'gpu_used_peak_mib=\tvram_peak_scope=whole_gpu' "${RUNNER_HISTORY_LEDGER}"
+  # Teardown still happened.
+  run bash -c "ls -d '${RUNNER_WORK_ROOT}'/jit-job-nosmi.* 2>/dev/null | wc -l"
+  [ "${output}" = "0" ]
+}
+
+@test "provision-job.sh keeps the job's exit status when it records GPU fields (#180)" {
+  make_nvidia_smi 2048
+  export CLI_RC=5
+  jf=$(jit_file ENC)
+  RUNNER_GPU=0 RUNNER_VRAM_GB=2 run "${SCRIPT}" job-vfail "${jf}" img
+  [ "${status}" -eq 5 ]
+  grep -q 'exit_status=5' "${RUNNER_HISTORY_LEDGER}"
+  grep -q 'gpu_used_peak_mib=2048' "${RUNNER_HISTORY_LEDGER}"
+}
+
+@test "provision-job.sh keeps the peak observed during a GPU job" {
+  cat >"${STUB}/nvidia-smi" <<EOF2
+#!/usr/bin/env bash
+if [[ -e "${WORK}/running" ]]; then
+  printf '4096\n'
+else
+  printf '1024\n'
+fi
+EOF2
+  cat >"${STUB}/docker" <<EOF2
+#!/usr/bin/env bash
+touch "${WORK}/running"
+for _ in {1..100}; do
+  if grep -qx 4096 "${RUNNER_WORK_ROOT}"/jit-job-peak.*.vram.* 2>/dev/null; then
+    rm "${WORK}/running"
+    exit 0
+  fi
+  sleep 0.02
+done
+exit 1
+EOF2
+  chmod +x "${STUB}/nvidia-smi" "${STUB}/docker"
+  export RUNNER_VRAM_SAMPLE_INTERVAL=0.01
+  RUNNER_GPU=0 RUNNER_VRAM_GB=4 run "${SCRIPT}" job-peak "$(jit_file ENC)" img
+  [ "${status}" -eq 0 ]
+  grep -q $'gpu_used_peak_mib=4096\tvram_peak_scope=whole_gpu' "${RUNNER_HISTORY_LEDGER}"
+  [ -z "$(find "${RUNNER_WORK_ROOT}" -name '*.vram.*' -print)" ]
+}
+
+@test "provision-job.sh still runs if the VRAM sample file cannot be created" {
+  local real_mktemp
+  real_mktemp=$(command -v mktemp)
+  cat >"${STUB}/mktemp" <<EOF2
+#!/usr/bin/env bash
+[[ \$* != *.vram.* ]] || exit 1
+exec ${real_mktemp} "\$@"
+EOF2
+  chmod +x "${STUB}/mktemp"
+  RUNNER_GPU=0 RUNNER_VRAM_GB=4 run "${SCRIPT}" job-no-file "$(jit_file ENC)" img
+  [ "${status}" -eq 0 ]
+  [ -s "${CAP}" ]
+  grep -q $'gpu_used_peak_mib=\tvram_peak_scope=whole_gpu' "${RUNNER_HISTORY_LEDGER}"
+  [ -z "$(find "${RUNNER_WORK_ROOT}" -mindepth 1 -print)" ]
+}
+
+@test "provision-job.sh marks an unpinned VRAM fallback peak unavailable" {
+  RUNNER_GPU='' RUNNER_VRAM_GB=unknown run "${SCRIPT}" job-unknown "$(jit_file ENC)" img
+  [ "${status}" -eq 0 ]
+  grep -q $'gpu_used_peak_mib=\tvram_peak_scope=unavailable' "${RUNNER_HISTORY_LEDGER}"
 }

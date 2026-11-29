@@ -89,11 +89,14 @@ func main() {
 	//   - the GPU/device detector (#103/#113): one line per device from the
 	//     enumeration command (default nvidia-smi -L), sizing a mode: auto type;
 	//   - the reactive host probe (ADR-0005, #163): live per-resource headroom
-	//     from host-probe.sh, driving reactive live-admission for the default types.
+	//     from host-probe.sh, driving reactive live-admission for the default types;
+	//   - the GPU VRAM probe (#180): per-GPU memory from gpu-probe.sh, driving
+	//     shared-GPU admission for a mode: vram type.
 	// A missing tool falls back to the listener's conservative default bound.
 	detector := listener.DeviceDetector(listener.CommandDeviceDetector{Name: envOr("DEVICE_DETECT_CMD", "nvidia-smi")})
 	hostProbe := listener.HostProbe(listener.CommandHostProbe{Name: resolveScriptPath(exe, "HOST_PROBE_CMD", "host-probe.sh")})
-	deps := listener.InstanceDeps{Detector: detector, HostProbe: hostProbe}
+	gpuProbe := listener.GPUProbe(listener.CommandGPUProbe{Name: resolveScriptPath(exe, "GPU_PROBE_CMD", "gpu-probe.sh")})
+	deps := listener.InstanceDeps{Detector: detector, HostProbe: hostProbe, GPUProbe: gpuProbe}
 
 	// Per-runner-type config (#110/#112): when RUNNER_TYPES_CONFIG is set, the Go
 	// loader is the authoritative parser (ADR-0003). The selected runner type
@@ -142,9 +145,10 @@ func main() {
 		reserve = inst.Config.Reserve
 		// Carry exactly the seam this type resolved to: a device-sized (GPU) type
 		// gets the detector and no probe; a reactive type gets the probe and no
-		// detector.
+		// detector; a vram type gets only the GPU probe.
 		detector = inst.Config.DeviceDetector
 		hostProbe = inst.Config.HostProbe
+		gpuProbe = inst.Config.GPUProbe
 		log.Printf("runner type %q -> scale set %q in runner group %q (labels=%v)", inst.Name, inst.ScaleSet, inst.RunnerGroup, inst.Labels)
 	} else {
 		// The scale set's IDENTIFIER, not the runs-on target (see above).
@@ -152,6 +156,8 @@ func main() {
 		runnerGroup = envOr("RUNNER_GROUP", listener.DefaultRunnerGroup)
 		image = envOr("RUNNER_IMAGE", "ghcr.io/actions/actions-runner:latest")
 		// Reactive by default; AUTO_SIZE_DEVICES opts into device sizing instead.
+		// Shared-GPU admission needs a runner-type config (mode: vram).
+		gpuProbe = nil
 		if os.Getenv("AUTO_SIZE_DEVICES") != "" {
 			hostProbe = nil
 		} else {
@@ -201,6 +207,7 @@ func main() {
 		Image:          image,
 		DeviceDetector: detector,
 		HostProbe:      hostProbe,
+		GPUProbe:       gpuProbe,
 		Reserve:        reserve,
 		Reaper:         reaper,
 		Devices:        devices,

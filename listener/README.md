@@ -132,6 +132,7 @@ docker run --rm -e GITHUB_CONFIG_URL -e GITHUB_TOKEN -e SCALE_SET_NAME \
 | `RUNNER_IMAGE` | per-job container image (default `ghcr.io/actions/actions-runner:latest`) |
 | `AUTO_SIZE_DEVICES` | when set, size the pool to the detected device count (#103) instead of reactive live-admission |
 | `DEVICE_DETECT_CMD` | device-enumeration command for auto-sizing (default `nvidia-smi`, one device per output line) |
+| `GPU_PROBE_CMD` | per-GPU index, device minor and VRAM reader for `mode: vram` (default installed `listener/gpu-probe.sh`; ADR-0007, #180) |
 | `HOST_PROBE_CMD` | host reader for reactive live-admission (default installed `listener/host-probe.sh`; ADR-0005, #163) |
 | `PROVISION_SCRIPT` | default installed `listener/provision-job.sh` |
 | `REAP_SCRIPT` | orphan-sweep entrypoint (default installed `listener/reap.sh`) |
@@ -251,6 +252,9 @@ Pin the builder images by digest in production via `RUNNER_KANIKO_IMAGE` /
   record admission headroom. A batch that would breach the reserve parks and
   re-probes.
   The host reading is `host-probe.sh` (`HOST_PROBE_CMD`).
+- **GPU VRAM admission (ADR-0007, #180):** `mode: vram` gates dispatch on
+  declared per-GPU VRAM and live reserve. Capacity snapshots estimate how
+  many GPUs can take another 1 GiB job, limited by free worker slots.
 - **Auto-sizing (#103):** with `AUTO_SIZE_DEVICES` (or `mode: auto`), the bound
   follows the detected device count instead of reactive admission; otherwise a
   sane default. The internal semaphore is only a goroutine safety ceiling.

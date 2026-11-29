@@ -70,15 +70,27 @@
 #                                                       not configured (ADR-0005, #163)
 #                                 reserve: N            reactive, keep N% free
 #                                                       (upward-only, minimum 10)
-#                                 mode: auto            size from detected GPU
-#                                                       count (#113; reactive
-#                                                       GPU/VRAM is #164)
+#                                 mode: vram            shared GPU: admit gpu
+#                                                       jobs by the VRAM they
+#                                                       declare (vram-gb-<N>),
+#                                                       several per GPU when
+#                                                       they fit (ADR-0007, #180)
+#                                 reserve: N (vram)     keep N% of each GPU free
+#                                                       (upward-only, minimum 20)
+#                               The older device-count mode (auto, one job per
+#                               detected GPU, #113) stays valid.
 #                               There is no fixed operator count.
 
 runner_types:
-  # --- First concrete type: GPU (#113) -------------------------------------
-  # Auto concurrency = detected GPU count (the listener runs nvidia-smi -L and
-  # sizes its worker pool to one slot per GPU). Devices are passed through
+  # --- First concrete type: GPU (#113, #180) -------------------------------
+  # Shared-GPU concurrency (ADR-0007): a job declares the VRAM it needs with
+  # one runs-on label, vram-gb-<N> or vram-gb-all; several jobs share a GPU
+  # while their declarations fit the GPU's VRAM less the reserve, and the
+  # live free VRAM (nvidia-smi, which also counts work the listener did not
+  # start) still keeps the reserve. A job with no vram-gb label holds the
+  # whole GPU, so undeclared jobs still run one per GPU. Nothing caps a job's
+  # real VRAM use: declare honestly, using the gpu_used_peak_mib the job
+  # history ledger records. Devices are passed through
   # precisely (no --privileged); the baseline container hardening + the ADR-0011
   # approval gate keep unapproved untrusted code off this rootful device host.
   - name: gpu
@@ -88,7 +100,9 @@ runner_types:
     scale_set: gpu
     # This host's runner group. Omitted = Default.
     # runner_group: ci-<host>
-    labels: [self-hosted, linux, x64, gpu, cuda]
+    # Every vram-gb-* value a job may declare must be a scale-set label, since
+    # a job's runs-on labels must all be on the scale set.
+    labels: [self-hosted, linux, x64, gpu, cuda, vram-gb-1, vram-gb-2, vram-gb-4, vram-gb-8, vram-gb-16, vram-gb-32, vram-gb-64, vram-gb-128, vram-gb-all]
     # Self-built GPU image (#121): the CUDA/device stack layered on the SEC-5
     # base (images/runner-gpu.Dockerfile -> images/runner-base.Dockerfile, whose
     # runner tarball passed verify_runner_tarball before being baked in). It
@@ -99,6 +113,9 @@ runner_types:
     # and pin that digest instead.
     # actions-runner 2.338.2
     image: ghcr.io/ycpss91255-lab/gpu-runner@sha256:2846d90a90e9e9bc7b4baecd856600445786d9bd2af63297ebd167910e467cd8
+    # List every /dev/nvidia<minor> on the host. A pinned job receives the
+    # node matching its GPU minor, plus the shared control nodes.
+    # NVIDIA_VISIBLE_DEVICES is set to the GPU index.
     devices:
       - /dev/nvidia0
       - /dev/nvidiactl
@@ -108,8 +125,11 @@ runner_types:
     # sets no daemonless build_tool. Enabling the socket is ROOT-EQUIVALENT on
     # the host: enable only for trusted jobs (ADR-0011 approval gate).
     # docker_socket: /var/run/docker.sock
+    # If nvidia-smi fails, admit one whole-GPU job per known GPU, or one
+    # unpinned job total before the first good reading.
     concurrency:
-      mode: auto
+      mode: vram
+      reserve: 20
 
   # --- A second type, shown to prove "two types, no code change" (#112) -----
   # The CPU sample pins the published ghcr.io/ycpss91255-lab/runner-cpu image

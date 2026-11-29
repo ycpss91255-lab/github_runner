@@ -8,6 +8,17 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **GPU jobs declare their VRAM and share a GPU** (ADR-0007, #180): a gpu type
+  with `concurrency: mode: vram` admits a job that adds `vram-gb-<N>` or
+  `vram-gb-all` to `runs-on` on the first GPU where the committed VRAM plus its
+  declaration fits `floor(vram_gib * (1 - reserve / 100))` and the live free VRAM is
+  still at least `reserve` (default and minimum 20). Jobs without a VRAM label hold
+  the whole GPU. Pinning uses the NVIDIA device minor and runtime index. If `nvidia-smi` fails,
+  the listener admits one whole-GPU job per previously detected GPU or one
+  unpinned job if no GPU has been detected. The ledger records the charged
+  GiB and the sampled whole-GPU peak for pinned jobs. The gpu sample uses
+  `mode: vram` and lists powers of two from `vram-gb-1` through
+  `vram-gb-128` and `vram-gb-all`. `mode: auto` remains available.
 - **CPU jobs declare RAM too** (ADR-0006 amended, #175): RAM defaults to 4 GB
   per declared core, and `ram-gb-<N>` or `ram-gb-all` sets it. The listener
   charges both cores and GB against per-host budgets. The cpu sample type now

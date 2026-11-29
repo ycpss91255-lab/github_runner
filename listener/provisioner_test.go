@@ -287,3 +287,58 @@ func TestContainerProvisionerDockerSocketEnv(t *testing.T) {
 		})
 	}
 }
+
+// A job pinned to a GPU (#180) passes the GPU index and its charged VRAM as
+// explicit environment: RUNNER_GPU makes the bash seam set
+// NVIDIA_VISIBLE_DEVICES to that GPU only, and RUNNER_VRAM_GB goes into the
+// job's ledger record.
+func TestContainerProvisionerPassesGPUAsEnv(t *testing.T) {
+	capFile := filepath.Join(t.TempDir(), "env")
+	script := writeScript(t, "#!/usr/bin/env bash\n"+
+		"printf 'GPU=[%s] VRAM=[%s]\\n' \"${RUNNER_GPU-<unset>}\" \"${RUNNER_VRAM_GB-<unset>}\" > '"+capFile+"'\n")
+	p := &ContainerProvisioner{Script: script}
+	if err := p.Provision(context.Background(), ProvisionRequest{
+		JobID: "job-gpu", Image: "img", EncodedJITConfig: "ENC", GPU: 1, VRAMGB: 8,
+	}); err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	got, _ := os.ReadFile(capFile)
+	if strings.TrimSpace(string(got)) != "GPU=[1] VRAM=[8]" {
+		t.Errorf("GPU env = %q, want GPU=[1] VRAM=[8]", string(got))
+	}
+}
+
+// CPU jobs clear inherited GPU settings. An unpinned VRAM job clears the
+// pin and tells the provisioner that its charge and peak are unavailable.
+func TestContainerProvisionerUnpinnedGPUEnv(t *testing.T) {
+	t.Setenv("RUNNER_GPU", "7")
+	t.Setenv("RUNNER_VRAM_GB", "99")
+	capFile := filepath.Join(t.TempDir(), "env")
+	script := writeScript(t, "#!/usr/bin/env bash\n"+
+		"printf 'GPU=[%s] VRAM=[%s]\\n' \"${RUNNER_GPU-<unset>}\" \"${RUNNER_VRAM_GB-<unset>}\" > '"+capFile+"'\n")
+	p := &ContainerProvisioner{Script: script}
+	for _, tc := range []struct {
+		name     string
+		request  ProvisionRequest
+		wantVRAM string
+	}{
+		{name: "CPU", request: ProvisionRequest{GPU: -1}},
+		{name: "zero-value CPU request"},
+		{name: "VRAM fallback", request: ProvisionRequest{GPU: -1, GPUFallback: true}, wantVRAM: "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := tc.request
+			req.JobID, req.Image, req.EncodedJITConfig = "job", "img", "ENC"
+			if err := p.Provision(context.Background(), req); err != nil {
+				t.Fatalf("Provision: %v", err)
+			}
+			got, err := os.ReadFile(capFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "GPU=[] VRAM=[" + tc.wantVRAM + "]"; strings.TrimSpace(string(got)) != want {
+				t.Errorf("GPU env = %q, want %q", got, want)
+			}
+		})
+	}
+}

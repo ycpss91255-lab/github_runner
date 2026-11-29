@@ -326,3 +326,8 @@ EOF
     return 1
   fi
 }
+
+@test "SCRIPTS enumerates listener/gpu-probe.sh so shellcheck covers it (#180)" {
+  run bash -c "grep -E '^SCRIPTS :=' '${JUSTFILE}' | grep -F 'listener/gpu-probe.sh'"
+  [ "${status}" -eq 0 ]
+}

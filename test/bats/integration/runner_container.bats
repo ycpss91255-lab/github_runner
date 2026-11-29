@@ -447,3 +447,39 @@ teardown() { rm -rf "${FAKE_RH}" "${STUB}"; }
   [ "$(grep -cxF -- '--runtime' "${CAP}")" -eq 1 ]
   grep -A1 -xF -- '--runtime' "${CAP}" | grep -qxF -- 'nvidia'
 }
+
+# --- #180 a job pinned to one GPU sees only that GPU ---
+# The gpu image sets NVIDIA_VISIBLE_DEVICES=all, so the nvidia runtime would
+# hand every GPU to the job whatever --device says. RUNNER_GPU overrides it.
+
+@test "runner_container_run pins the job to RUNNER_GPU via NVIDIA_VISIBLE_DEVICES (#180)" {
+  make_cli docker
+  RUNNER_GPU=1 RUNNER_RUNTIME=nvidia \
+    run runner_container_run "${RUNNER_DIR}" ENC my/image:tag
+  [ "${status}" -eq 0 ]
+  grep -A1 -xF -- '--env' "${CAP}" | grep -qxF -- 'NVIDIA_VISIBLE_DEVICES=1'
+  [ "$(grep -cF -- 'NVIDIA_VISIBLE_DEVICES' "${CAP}")" -eq 1 ]
+  # The pin is an engine flag, never part of the credential env-file.
+  ! grep -qF -- 'NVIDIA_VISIBLE_DEVICES' "${ENVCAP}"
+}
+
+@test "runner_container_run sets no NVIDIA_VISIBLE_DEVICES without RUNNER_GPU (#180)" {
+  make_cli docker
+  run runner_container_run "${RUNNER_DIR}" ENC my/image:tag
+  [ "${status}" -eq 0 ]
+  ! grep -qF -- 'NVIDIA_VISIBLE_DEVICES' "${CAP}"
+  RUNNER_GPU='' run runner_container_run "${RUNNER_DIR}" ENC my/image:tag
+  [ "${status}" -eq 0 ]
+  ! grep -qF -- 'NVIDIA_VISIBLE_DEVICES' "${CAP}"
+}
+
+@test "runner_container_run places the GPU pin before the image (#180)" {
+  make_cli docker
+  RUNNER_GPU=0 run runner_container_run "${RUNNER_DIR}" ENC my/image:tag
+  [ "${status}" -eq 0 ]
+  pin_line=$(grep -nxF -- 'NVIDIA_VISIBLE_DEVICES=0' "${CAP}" | cut -d: -f1)
+  image_line=$(grep -nxF -- 'my/image:tag' "${CAP}" | cut -d: -f1)
+  [ -n "${pin_line}" ]
+  [ -n "${image_line}" ]
+  [ "${pin_line}" -lt "${image_line}" ]
+}

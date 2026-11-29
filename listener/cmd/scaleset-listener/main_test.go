@@ -44,6 +44,7 @@ func TestResolveScriptPath(t *testing.T) {
 		name string
 	}{
 		{key: "HOST_PROBE_CMD", name: "host-probe.sh"},
+		{key: "GPU_PROBE_CMD", name: "gpu-probe.sh"},
 		{key: "PROVISION_SCRIPT", name: "provision-job.sh"},
 		{key: "REAP_SCRIPT", name: "reap.sh"},
 	} {

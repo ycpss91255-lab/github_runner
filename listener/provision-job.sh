@@ -24,6 +24,10 @@
 #   RUNNER_BUILD_TOOL         daemonless image builder (kaniko/buildkit), #119
 #   RUNNER_DOCKER_SOCKET      opt-in host Docker socket path (empty = off), #116
 #   RUNNER_JOB_WORKDIR       absolute same-path work folder for socket jobs
+#   RUNNER_GPU                index of the GPU a vram job is pinned to (#180);
+#                             empty = not pinned
+#   RUNNER_VRAM_GB            VRAM GiB charged, or "unknown" for an unpinned
+#                             vram-mode job
 #
 # Each invocation runs EXACTLY ONE ephemeral job in a throwaway container that
 # is torn down on exit (--rm), then returns the in-container job's exit status
@@ -101,11 +105,31 @@ fi
 # (<runner_dir>.jitconfig.env) and removes it with a RETURN trap. That trap does
 # not run when this script is terminated mid-job (e.g. SIGTERM on a listener
 # restart), so the EXIT trap removes the env file too.
-# Quote the cleanup arguments for the trap's second parse (#142).
-printf -v purge_args '%q %q' "${runner_dir}" "${image}"
-printf -v env_file_q '%q' "${runner_dir%/}.jitconfig.env"
-# shellcheck disable=SC2064  # expand now using %q
-trap "rm -f -- ${env_file_q}; runner_workdir_purge ${purge_args}" EXIT
+# Peak VRAM sampler state (#180): a pinned job's peak is kept in a private
+# sibling of the runner dir (never inside it: a socket job's runner dir is
+# mounted into the job), removed with the rest on exit.
+vram_peak_file=""
+vram_sampler_pid=""
+vram_sampler_stop() {
+  if [[ -n "${vram_sampler_pid}" ]]; then
+    kill "${vram_sampler_pid}" 2>/dev/null || :
+    wait "${vram_sampler_pid}" 2>/dev/null || :
+    vram_sampler_pid=""
+  fi
+}
+# shellcheck disable=SC2317  # called by the EXIT trap
+cleanup() {
+  vram_sampler_stop
+  if [[ -n "${vram_peak_file}" ]]; then
+    rm -f -- "${vram_peak_file}" || :
+  fi
+  rm -f -- "${runner_dir%/}.jitconfig.env"
+  runner_workdir_purge "${runner_dir}" "${image}"
+}
+trap cleanup EXIT
+if [[ -n "${RUNNER_GPU}" ]]; then
+  vram_peak_file=$(mktemp "${runner_dir%/}.vram.XXXXXX" 2>/dev/null) || vram_peak_file=""
+fi
 if [[ -n "${RUNNER_DOCKER_SOCKET}" ]]; then
   chmod 0777 -- "${runner_dir}"
 fi
@@ -131,9 +155,70 @@ fi
 # listener still gets the job's outcome via the exit status below and its own
 # structured per-job record (#131). provision-job's OWN diagnostics (FAIL lines)
 # remain on its stderr, unaffected by this redirect of the container run.
+#
+# A job pinned to a GPU (#180) has that GPU's used VRAM sampled while it runs
+# (once before, every RUNNER_VRAM_SAMPLE_INTERVAL seconds, once after) and the
+# peak recorded in its ledger record, so repos can choose vram-gb-<N> from data.
+# The peak is for the WHOLE GPU, not this job alone: nvidia-smi's per-process
+# view misses Vulkan/graphics contexts (Isaac/Kit), and container PIDs would
+# need mapping (ADR-0007). Best-effort: a failing nvidia-smi records no peak
+# and never fails the job.
+vram_sample() {
+  local used prev=""
+  used=$(timeout -k 1s 2s nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits \
+    -i "${RUNNER_GPU}" 2>/dev/null) || return 0
+  used=${used//[[:space:]]/}
+  [[ ${used} =~ ^[0-9]{1,9}$ ]] || return 0
+  prev=$(cat -- "${vram_peak_file}" 2>/dev/null) || return 0
+  if [[ -z "${prev}" ]] || (( 10#${used} > 10#${prev} )); then
+    { printf '%d\n' "$((10#${used}))" >"${vram_peak_file}"; } 2>/dev/null || :
+  fi
+  return 0
+}
+if [[ -n "${vram_peak_file}" ]]; then
+  vram_sample
+  # The TERM trap kills the pending sleep too, so stopping the sampler leaves
+  # no orphaned sleep behind.
+  sampler_parent=$BASHPID
+  (
+    sleep_pid=""
+    trap '[[ -z "${sleep_pid}" ]] || kill "${sleep_pid}" 2>/dev/null; exit 0' TERM
+    while kill -0 "${sampler_parent}" 2>/dev/null; do
+      sleep "${RUNNER_VRAM_SAMPLE_INTERVAL:-5}" &
+      sleep_pid=$!
+      wait "${sleep_pid}" || break
+      sleep_pid=""
+      if kill -0 "${sampler_parent}" 2>/dev/null; then
+        vram_sample
+      fi
+    done
+    if ! kill -0 "${sampler_parent}" 2>/dev/null; then
+      rm -f -- "${vram_peak_file}"
+    fi
+  ) </dev/null >/dev/null 2>&1 &
+  vram_sampler_pid=$!
+fi
 status=0
 runner_container_run_bounded "${runner_dir}" "${encoded}" "${image}" "${job_id}" \
   >/dev/null 2>&1 || status=$?
+
+gpu_fields=()
+if [[ -n "${RUNNER_GPU}" ]]; then
+  peak=""
+  if [[ -n "${vram_peak_file}" ]]; then
+    vram_sampler_stop
+    vram_sample
+    peak=$(cat -- "${vram_peak_file}" 2>/dev/null) || peak=""
+  fi
+  gpu_fields=(
+    "gpu_index=${RUNNER_GPU}"
+    "vram_charged_gb=${RUNNER_VRAM_GB:-}"
+    "gpu_used_peak_mib=${peak}"
+    "vram_peak_scope=whole_gpu"
+  )
+elif [[ "${RUNNER_VRAM_GB:-}" == unknown ]]; then
+  gpu_fields=("gpu_used_peak_mib=" "vram_peak_scope=unavailable")
+fi
 
 # Capture-before-teardown hook (ADR-0002, #123/#154): write ONLY the trusted
 # ledger record (#124, secrets redacted; mirrored per-job) and run the
@@ -154,7 +239,8 @@ runner_history_capture "${job_id}" "${status}" \
   "trigger_repo=${RUNNER_TRIGGER_REPO:-}" \
   "trigger_workflow=${RUNNER_TRIGGER_WORKFLOW:-}" \
   "trigger_commit=${RUNNER_TRIGGER_COMMIT:-}" \
-  "trigger_actor=${RUNNER_TRIGGER_ACTOR:-}"
+  "trigger_actor=${RUNNER_TRIGGER_ACTOR:-}" \
+  "${gpu_fields[@]}"
 
 # Propagate the in-container job's exit status so the listener can surface a
 # failed job and tear its session down. The EXIT trap now removes the runner dir
