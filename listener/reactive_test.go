@@ -437,6 +437,26 @@ func TestPinnedJobRequestCarriesAdmittedCardTotal(t *testing.T) {
 	}
 }
 
+// admitGPU hands back the admitted card's own total (#185) rather than leaving
+// the caller to look it up in a snapshot the reporter may replace; a job with
+// no pin (no reading ever) gets 0.
+func TestAdmitGPUReturnsAdmittedCardTotal(t *testing.T) {
+	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
+		Config{GPUProbe: stubGPUProbe{gpus: []GPU{rtx5090(0, 30000), rtx2000(1, 0)}},
+			Reserve: 20, SettleWindow: time.Millisecond, MaxRunners: 100})
+	gpu, _, _, total, ok := l.admitGPU(context.Background(), []string{"vram-gb-4"})
+	if !ok || gpu != 1 || total != 16380 {
+		t.Fatalf("admitGPU = (gpu %d, total %d, %v), want (1, 16380, true)", gpu, total, ok)
+	}
+
+	idle := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
+		Config{GPUProbe: stubGPUProbe{err: errors.New("no nvidia-smi")}, Reserve: 20, SettleWindow: time.Millisecond, MaxRunners: 100})
+	gpu, _, _, total, ok = idle.admitGPU(context.Background(), []string{"vram-gb-1"})
+	if !ok || gpu != -1 || total != 0 {
+		t.Fatalf("unpinned admitGPU = (gpu %d, total %d, %v), want (-1, 0, true)", gpu, total, ok)
+	}
+}
+
 // A job with no vram-gb label holds the whole GPU, so a second one waits for
 // the first to finish: today's one-job-per-GPU behaviour is the default.
 func TestUndeclaredGPUJobsRunOnePerGPU(t *testing.T) {
@@ -498,7 +518,7 @@ func TestAdmitGPUSettlesThenAdmits(t *testing.T) {
 	p := &countingGPUProbe{overUntil: 2, over: []GPU{rtx5090(0, 30000)}, ok: []GPU{rtx5090(0, 0)}}
 	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
 		Config{GPUProbe: p, Reserve: 20, SettleWindow: time.Millisecond, MaxRunners: 100})
-	gpu, _, gb, ok := l.admitGPU(context.Background(), []string{"vram-gb-4"})
+	gpu, _, gb, _, ok := l.admitGPU(context.Background(), []string{"vram-gb-4"})
 	if !ok || gpu != 0 || gb != 4 {
 		t.Fatalf("admitGPU = (%d, %d, %v), want (0, 4, true) once the GPU frees", gpu, gb, ok)
 	}
@@ -516,7 +536,7 @@ func TestAdmitGPUCtxCancelUnblocks(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		cancel()
 	}()
-	if _, _, _, ok := l.admitGPU(ctx, []string{"vram-gb-1"}); ok {
+	if _, _, _, _, ok := l.admitGPU(ctx, []string{"vram-gb-1"}); ok {
 		t.Fatal("admitGPU must return false when cancelled while no GPU has room")
 	}
 }
@@ -640,14 +660,14 @@ func TestGPUAdmissionFailSafeUsesLastKnownGPUs(t *testing.T) {
 		Config{GPUProbe: p, Reserve: 20, SettleWindow: time.Millisecond, MaxRunners: 100})
 	ctx := context.Background()
 
-	gpu, _, gb, ok := l.admitGPU(ctx, []string{"vram-gb-4"})
+	gpu, _, gb, _, ok := l.admitGPU(ctx, []string{"vram-gb-4"})
 	if !ok || gpu != 0 || gb != 4 {
 		t.Fatalf("healthy admitGPU = (%d, %d, %v), want (0, 4, true)", gpu, gb, ok)
 	}
 	l.chargeGPU(gpu, gb)
 
 	p.set(nil, errors.New("nvidia-smi failed"))
-	gpu, _, gb, ok = l.admitGPU(ctx, []string{"vram-gb-1"})
+	gpu, _, gb, _, ok = l.admitGPU(ctx, []string{"vram-gb-1"})
 	if !ok || gpu != 1 || gb != 25 {
 		t.Fatalf("fail-safe admitGPU = (%d, %d, %v), want (1, 25, true): the empty GPU, whole", gpu, gb, ok)
 	}
@@ -655,12 +675,12 @@ func TestGPUAdmissionFailSafeUsesLastKnownGPUs(t *testing.T) {
 
 	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancel()
-	if gpu, _, gb, ok := l.admitGPU(short, []string{"vram-gb-1"}); ok {
+	if gpu, _, gb, _, ok := l.admitGPU(short, []string{"vram-gb-1"}); ok {
 		t.Fatalf("fail-safe admitted (%d, %d) although every known GPU holds a job", gpu, gb)
 	}
 
 	l.releaseGPU(0, 4)
-	gpu, _, gb, ok = l.admitGPU(ctx, []string{"vram-gb-1"})
+	gpu, _, gb, _, ok = l.admitGPU(ctx, []string{"vram-gb-1"})
 	if !ok || gpu != 0 || gb != 25 {
 		t.Fatalf("fail-safe admitGPU after release = (%d, %d, %v), want (0, 25, true)", gpu, gb, ok)
 	}
@@ -671,14 +691,14 @@ func TestGPUAdmissionFailSafeUsesLastKnownGPUs(t *testing.T) {
 func TestGPUAdmissionFailSafeWithoutAnyReading(t *testing.T) {
 	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
 		Config{GPUProbe: stubGPUProbe{err: errors.New("no nvidia-smi")}, Reserve: 20, SettleWindow: time.Millisecond, MaxRunners: 100})
-	gpu, _, _, ok := l.admitGPU(context.Background(), []string{"vram-gb-1"})
+	gpu, _, _, _, ok := l.admitGPU(context.Background(), []string{"vram-gb-1"})
 	if !ok || gpu != -1 {
 		t.Fatalf("admitGPU on an idle listener = (gpu %d, %v), want (-1, true)", gpu, ok)
 	}
 	l.inFlight.Store(1)
 	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if _, _, _, ok := l.admitGPU(short, []string{"vram-gb-1"}); ok {
+	if _, _, _, _, ok := l.admitGPU(short, []string{"vram-gb-1"}); ok {
 		t.Fatal("admitGPU without any reading admitted a second job beside a running one")
 	}
 }
@@ -789,7 +809,7 @@ func TestGPUFailSafeRecoveryWaitsForUnpinnedJob(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if _, _, _, ok := l.admitGPU(ctx, []string{"vram-gb-1"}); ok {
+	if _, _, _, _, ok := l.admitGPU(ctx, []string{"vram-gb-1"}); ok {
 		t.Fatal("probe recovery admitted work beside an unpinned job")
 	}
 }
