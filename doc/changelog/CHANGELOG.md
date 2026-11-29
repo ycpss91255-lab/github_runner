@@ -192,6 +192,11 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Listener pulls no longer fail on hosts with docker-credential-pass**:
+  `scaleset-listener@.service` sets `HOME` to the instance's runner home.
+  Under `ProtectHome` the docker CLI could not reach the credential store, so
+  every job whose image was not cached exited 126 within 50 ms and its GitHub
+  job stayed queued.
 - **Both runner images carry the baseline host tools jobs call.**
   Self-hosted jobs used to run on a full Ubuntu host, so org workflows call
   host tools outside any container. On the ephemeral GPU runner,
