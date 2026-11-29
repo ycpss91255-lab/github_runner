@@ -417,6 +417,26 @@ func TestVRAMJobsShareOneGPU(t *testing.T) {
 	}
 }
 
+// The request carries the total VRAM of the card the job was admitted onto
+// (#185), so the job can turn its charge into a fraction of that card. GPU 0
+// is busy, so the job lands on GPU 1, a 16380 MiB card, not the 32607 MiB one.
+func TestPinnedJobRequestCarriesAdmittedCardTotal(t *testing.T) {
+	prov, stop := heldGPUListen(t, []GPU{rtx5090(0, 30000), rtx2000(1, 0)},
+		assigned(1, "four", "gpu", "vram-gb-4"),
+	)
+	defer stop()
+	req, ok := prov.next(t, 2*time.Second)
+	if !ok {
+		t.Fatal("the vram-gb-4 job never started")
+	}
+	if req.GPU != 1 {
+		t.Fatalf("job pinned to GPU %d, want GPU 1", req.GPU)
+	}
+	if req.VRAMTotalMiB != 16380 {
+		t.Errorf("VRAMTotalMiB = %d, want 16380 (the admitted card, not 32607)", req.VRAMTotalMiB)
+	}
+}
+
 // A job with no vram-gb label holds the whole GPU, so a second one waits for
 // the first to finish: today's one-job-per-GPU behaviour is the default.
 func TestUndeclaredGPUJobsRunOnePerGPU(t *testing.T) {

@@ -569,6 +569,7 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 				GPU:          gpu,
 				GPUFallback:  l.gpuProbe != nil && gpu < 0,
 				VRAMGB:       vramGB,
+				VRAMTotalMiB: l.cardTotalMiB(gpu),
 			},
 		}
 		if l.cfg.DockerSocket != "" {
@@ -964,6 +965,22 @@ func (l *Listener) admitGPU(ctx context.Context, labels []string) (gpu, minor in
 			return 0, 0, 0, false
 		}
 	}
+}
+
+// cardTotalMiB is the total memory, in MiB, of GPU gpu from the last good
+// reading (#185); 0 for an unpinned job or an unknown card.
+func (l *Listener) cardTotalMiB(gpu int) int64 {
+	if gpu < 0 {
+		return 0
+	}
+	l.vramMu.Lock()
+	defer l.vramMu.Unlock()
+	for _, g := range l.lastGPUs {
+		if g.Index == gpu {
+			return g.TotalMiB
+		}
+	}
+	return 0
 }
 
 // idleReadings returns the GPUs with their stale live usage dropped, for the
