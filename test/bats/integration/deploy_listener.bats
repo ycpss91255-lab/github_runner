@@ -533,8 +533,10 @@ EOF
   run _deploy
   [ "${status}" -eq 0 ]
   [ -d "${PREFIX}/runners/gpu/work" ]
+  [ -d "${PREFIX}/runners/gpu/home" ]
   local dir
-  for dir in "${PREFIX}/runners" "${PREFIX}/runners/gpu" "${PREFIX}/runners/gpu/work"; do
+  for dir in "${PREFIX}/runners" "${PREFIX}/runners/gpu" "${PREFIX}/runners/gpu/work" \
+    "${PREFIX}/runners/gpu/home"; do
     grep -A4 -xF 'name=chown' "${CAP}" | grep -qxF "${dir}"
   done
   grep -A4 -xF 'name=chown' "${CAP}" | grep -qxF 'ci-runner:ci-runner'
@@ -736,7 +738,7 @@ _assert_migration_failure_note() {
   [ -d "${runner_home}/work" ]
   [ "${runner_home}" = "${PREFIX}/runners/gpu" ]
   grep -qxF "ReadWritePaths=${PREFIX}/runners/%i" "${unit}"
-  grep -qxF "Environment=HOME=${PREFIX}/runners/%i" "${unit}"
+  grep -qxF "Environment=HOME=${PREFIX}/runners/%i/home" "${unit}"
   grep -qxF "ExecStart=${PREFIX}/bin/scaleset-listener" "${unit}"
   grep -qxF "WorkingDirectory=${PREFIX}/listener" "${unit}"
   grep -qxF "EnvironmentFile=${ETC}/%i.env" "${unit}"

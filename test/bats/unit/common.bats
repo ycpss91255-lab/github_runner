@@ -27,6 +27,27 @@ setup() {
   [ "${status}" -ne 0 ]
 }
 
+@test "sourcing common.sh still refuses RUNNER_HOME equal to HOME" {
+  run bash -c "HOME=/x/y RUNNER_HOME=/x/y source '${LIB}'"
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *refusing* ]]
+}
+
+# #186: the listener unit sets HOME and the environment file sets RUNNER_HOME;
+# reap.sh sources common.sh under exactly that pair, so it must pass SEC-3.
+# Both values are derived from the unit template so this follows the unit.
+@test "sourcing common.sh passes SEC-3 with HOME and RUNNER_HOME as the listener unit sets them (#186)" {
+  local unit="${BATS_TEST_DIRNAME}/../../../deploy/scaleset-listener@.service"
+  local unit_home runner_home
+  unit_home=$(sed -n 's/^Environment=HOME=//p' "${unit}" | sed 's/%i/gpu/g')
+  runner_home=$(sed -n 's/^ReadWritePaths=//p' "${unit}" | sed 's/%i/gpu/g')
+  [ -n "${unit_home}" ]
+  [ "${runner_home}" = /opt/github-runner-listener/runners/gpu ]
+  run bash -c "HOME='${unit_home}' RUNNER_HOME='${runner_home}' source '${LIB}'"
+  [ "${status}" -eq 0 ]
+  [[ "${output}" != *refusing* ]]
+}
+
 @test "sourcing common.sh accepts a non-existent absolute RUNNER_HOME (first install)" {
   run bash -c "RUNNER_HOME=/tmp/does-not-exist-yet/runners source '${LIB}'"
   [ "${status}" -eq 0 ]

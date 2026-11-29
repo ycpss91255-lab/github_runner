@@ -83,6 +83,23 @@ inv() {
   [ -x "${SCRIPT}" ]
 }
 
+# #186: the listener unit sets HOME to a subdir of RUNNER_HOME. reap.sh sources
+# lib/common.sh, whose SEC-3 guard refuses RUNNER_HOME==HOME; with the unit's
+# shape the sweep must run, and with HOME==RUNNER_HOME it must still refuse.
+@test "reap.sh passes SEC-3 with HOME a subdir of RUNNER_HOME, as the listener unit sets it (#186)" {
+  inv orphanid orphan
+  HOME="${RUNNER_HOME}/home" run "${SCRIPT}"
+  [ "${status}" -eq 0 ]
+  [[ "${output}" != *"FATAL: refusing"* ]]
+  grep -qxF -- 'orphanid' "${RM_CAP}"
+}
+
+@test "reap.sh still refuses to run when HOME equals RUNNER_HOME (#186)" {
+  HOME="${RUNNER_HOME}" run "${SCRIPT}"
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"refusing RUNNER_HOME"* ]]
+}
+
 @test "reap.sh removes an orphan container and prunes its stale temp dir (#105/#106)" {
   inv orphanid orphan
   mkdir -p "${RUNNER_WORK_ROOT}/jit-orphan.XYZ"
