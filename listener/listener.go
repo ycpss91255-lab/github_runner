@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -232,6 +233,12 @@ type Listener struct {
 	sem      chan struct{} // counting semaphore: one token per in-flight slot
 	wg       sync.WaitGroup
 	inFlight atomic.Int64 // jobs currently being provisioned (locally derived capacity, #102)
+	// committed is the sum of the cores running jobs declared (ADR-0006),
+	// charged at dispatch and released when the job exits. budget is the core
+	// budget from the latest probe, used to clamp a declared cost
+	// (cpu-cores-all, or N above the host) to what fits.
+	committed atomic.Int64
+	budget    atomic.Int64
 
 	// Reactive live-admission (ADR-0005, #163): when probe is set, each job is
 	// admitted only while every resource keeps reserve headroom free; settle is
@@ -461,9 +468,20 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 		if ctx.Err() != nil {
 			return nil
 		}
+		// The cores the next job declares (ADR-0006). A spare runner with no
+		// assignment yet runs whatever GitHub hands it, so it costs the default.
+		var labels []string
+		if len(pending) > 0 {
+			labels = pending[0].RequestLabels
+		}
+		cost := jobCores(labels, math.MaxInt32)
 		// Wait for local reserve headroom before starting each runner.
-		if l.probe != nil && !l.admitOne(ctx) {
+		if l.probe != nil && !l.admitOne(ctx, cost) {
 			return nil
+		}
+		charged := 0
+		if l.probe != nil {
+			charged = l.charge(cost)
 		}
 		// Acquire a worker slot (back-pressure when the pool is full). Honour
 		// cancellation so shutdown does not block forever waiting for a slot.
@@ -502,6 +520,7 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 			workDir, err := socketJobWorkDir(jobID)
 			if err != nil {
 				<-l.sem
+				l.committed.Add(-int64(charged))
 				if hasAssignment {
 					pending = pending[1:]
 					l.releaseAssignment(req.rawJobID)
@@ -518,6 +537,7 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 		cancel()
 		if err != nil {
 			<-l.sem
+			l.committed.Add(-int64(charged))
 			return err
 		}
 		req.EncodedJITConfig = jit
@@ -527,9 +547,10 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 		l.wg.Add(1)
 		l.inFlight.Add(1)
 		l.track(req.JobID)
-		go func(req assignedRequest, hasAssignment bool) {
+		go func(req assignedRequest, hasAssignment bool, charged int) {
 			defer l.wg.Done()
 			defer l.inFlight.Add(-1)
+			defer l.committed.Add(-int64(charged))
 			defer func() { <-l.sem }()
 			if hasAssignment {
 				defer l.releaseAssignment(req.rawJobID)
@@ -544,7 +565,7 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 			if err != nil {
 				l.reportJobErr(req.ProvisionRequest, err)
 			}
-		}(req, hasAssignment)
+		}(req, hasAssignment, charged)
 	}
 	return nil
 }
@@ -771,7 +792,8 @@ func (l *Listener) capacityFor(inFlight int) int {
 		if err != nil {
 			return 1
 		}
-		return admitCount(h, inFlight, l.reserve, l.bound)
+		l.budget.Store(int64(coreBudget(h, l.reserve)))
+		return admitCount(h, int(l.committed.Load()), l.reserve, l.bound)
 	}
 	spare := l.bound - inFlight
 	if spare < 0 {
@@ -786,13 +808,15 @@ func (l *Listener) capacityFor(inFlight int) int {
 // safe -- a probe error admits (the semaphore ceiling is the backstop, and
 // stranding acquired work is worse than a brief over-admit). It returns false
 // only when the context is cancelled, so a shutdown never blocks on a full host.
-func (l *Listener) admitOne(ctx context.Context) bool {
+func (l *Listener) admitOne(ctx context.Context, cost int) bool {
 	for {
 		h, err := l.probe.Probe(ctx)
 		if err != nil {
 			return true
 		}
-		if admits(h, int(l.inFlight.Load()), l.reserve) {
+		budget := coreBudget(h, l.reserve)
+		l.budget.Store(int64(budget))
+		if admits(h, int(l.committed.Load()), min(cost, budget), l.reserve) {
 			return true
 		}
 		select {
@@ -801,4 +825,19 @@ func (l *Listener) admitOne(ctx context.Context) bool {
 			return false
 		}
 	}
+}
+
+// charge commits an admitted job's declared cores, clamped to the latest core
+// budget so cpu-cores-all (or an N above the host) holds exactly the whole
+// budget, and returns the amount to release when the job exits. Before any
+// probe has succeeded the budget is unknown, and an oversized cost falls back
+// to the pool ceiling.
+func (l *Listener) charge(cost int) int {
+	limit := int(l.budget.Load())
+	if limit <= 0 {
+		limit = l.bound
+	}
+	charged := min(cost, limit)
+	l.committed.Add(int64(charged))
+	return charged
 }

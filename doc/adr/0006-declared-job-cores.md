@@ -1,0 +1,83 @@
+# 0006 — Jobs declare their CPU cores
+
+> Serves: Invariant 2 — Defaults fall towards safety
+
+- **Status**: Accepted
+- **Date**: 2026-11-29
+
+## Context
+
+ADR-0005 admits CPU jobs against live headroom and charges every job one
+`1/nproc` footprint, so an idle 8-core host admits a whole-host job on almost
+every core. base's bats-unit shards each run `jobs=nproc`, so a cyc-nuc ends up
+oversubscribed many times over, and its kcov coverage shards timed out (#170). Raising `reserve` would
+not fix it: the reserve is shared with memory, and the 1/nproc cost still
+describes a whole-host shard as one core.
+
+The real cost of a job is known only to the workflow that runs it. The owner
+chose (2026-11-29) to let each job declare it.
+
+## Decision
+
+**A CPU job declares its cost in cores with one runs-on label, and the listener
+charges that declaration against a per-host core budget.**
+
+- **Label.** `cpu-cores-<N>` or `cpu-cores-all`, matched case-insensitively. No
+  label costs 1 core, so undeclared jobs behave as before. `all`, or an N above
+  the budget, costs the whole budget and the job runs alone. Several
+  declarations take the largest.
+- **Budget.** `floor(nproc * (1 - reserve))`, at least 1. Examples: 7 on a
+  cyc-nuc (8 cores, reserve 10), 19 on ada2000's cpu type (28, reserve 30), 28 on
+  kai (32).
+- **Admission.** A job starts only while the committed cores plus its own fit
+  the budget, loadavg CPU free is at least `reserve` (load the listener did not
+  start, and jobs using more than they declare), and memory free is at least
+  `reserve`.
+- **Committed at dispatch.** A job's cores are charged when its runner is
+  dispatched and released when it exits, so a burst is counted at once and
+  loadavg lag no longer matters for listener-started work. This replaces the
+  `(inFlight+1) * 1/nproc` discount of ADR-0005.
+- **Routing.** A job's runs-on labels must be a subset of the scale set's, so
+  every cpu scale set carries `cpu-cores-1`, `cpu-cores-2`, `cpu-cores-4`,
+  `cpu-cores-8` and `cpu-cores-all` in `runner-types.yaml`. `scaleset-admin
+  sync-labels` rewrites a live scale set's labels without deleting it.
+- **Capacity.** The capacity advertised before GitHub assigns a job assumes the
+  default cost of 1, because a job's labels are known only once it is assigned.
+  A larger job then waits in `admitOne` on the host it was assigned to.
+
+Everything else in ADR-0005 stands: `reserve` is the only host knob, the
+settle window, the internal safety ceiling, fail-safe probing, and Go deciding
+while bash reads `/proc`.
+
+## Alternatives
+
+- **Per-host `max_jobs` cap (option a).** Rejected by the owner: it is the
+  hand-maintained roster ADR-0005 retired, and one number cannot serve both
+  whole-host shards and two-core lint jobs.
+- **Raise `reserve` per host.** Rejected: the reserve is shared with memory, so
+  starving CPU admission also starves memory-light hosts (ada2000).
+- **Acquire only the jobs that fit.** Filtering `JobAvailable` by declared cost
+  would leave unfitted jobs for other hosts, but it is unproven how GitHub
+  re-offers an unacquired job across same-labelled scale sets. Kept as a later
+  refinement once measured.
+- **Infer cost from the job name.** Rejected: names are free text owned by
+  every repo, and a label is already the routing contract.
+
+## Consequences
+
+- Workflows own their cost declaration. A job that under-declares still meets
+  the loadavg check, so the host degrades rather than collapses.
+- A runner is minted for one assignment but GitHub may give it a different
+  queued job. Committed cores therefore match in total, not job by job.
+- Head-of-line: within one batch a large job that does not fit parks the
+  smaller jobs behind it until it starts.
+- The label set on every cpu scale set is part of the routing contract. A new
+  `cpu-cores-<N>` value needs adding to `runner-types.yaml` and a
+  `sync-labels` on each host before workflows use it.
+
+## References
+
+- #170 (this change); ADR-0005 (amended by this record); #163.
+- `listener/hostprobe.go` (`jobCores`, `coreBudget`, `admits`, `admitCount`),
+  `listener/listener.go` (`reconcile`, `admitOne`, `charge`, `capacityFor`),
+  `listener/scalesetadmin.go` (`SyncScaleSetLabels`).

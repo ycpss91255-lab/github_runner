@@ -47,15 +47,21 @@ func TestReactiveCapacityFromHeadroom(t *testing.T) {
 		return New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
 			Config{HostProbe: p, Reserve: 10, MaxRunners: 100})
 	}
-	// Abundant: cpu free 1.0, footprint 0.125, reserve 0.10 -> 7 fit.
-	abundant := newL(stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Footprint: 0.125}})
+	// Abundant: 8 cores, reserve 0.10 -> a budget of 7 one-core jobs.
+	abundant := newL(stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8}})
 	if got := abundant.capacityFor(0); got != 7 {
 		t.Errorf("abundant capacity = %d, want 7", got)
 	}
-	// Near the line: cpu free 0.30 -> admits(0)=0.175>=.10 but admits(1)=0.05<.10 -> exactly 1.
-	nearLine := newL(stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 0.30, ResourceMem: 1.0}, Footprint: 0.125}})
+	// Six cores committed: exactly one more one-core job fits.
+	nearLine := newL(stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 0.30, ResourceMem: 1.0}, Cores: 8}})
+	nearLine.committed.Store(6)
 	if got := nearLine.capacityFor(0); got != 1 {
 		t.Errorf("near-line capacity = %d, want 1", got)
+	}
+	// loadavg over the line: nothing more fits.
+	busy := newL(stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 0.05, ResourceMem: 1.0}, Cores: 8}})
+	if got := busy.capacityFor(0); got != 0 {
+		t.Errorf("over-the-line capacity = %d, want 0", got)
 	}
 	// Probe failure: conservative 1, never 0.
 	failing := newL(stubProbe{err: errors.New("probe boom")})
@@ -65,9 +71,9 @@ func TestReactiveCapacityFromHeadroom(t *testing.T) {
 }
 
 // The #163 success criterion: a burst of 8 CPU-heavy shards arriving in one
-// message must never breach the 10% line. On an 8-core-equivalent host
-// (footprint 0.125, cpu free 1.0), reactive admission lets 7 run (12.5% free)
-// and parks the 8th until a slot frees, self-healing when a job finishes. The
+// message must never breach the 10% line. On an 8-core host (cpu free 1.0) the
+// budget is 7 cores, so 7 undeclared (one-core) shards run and the 8th parks
+// until a slot frees, self-healing when a job finishes. The
 // safety ceiling (MaxRunners) is set high so only the reactive gate binds.
 func TestReactiveBurstNeverBreachesReserve(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -86,7 +92,7 @@ func TestReactiveBurstNeverBreachesReserve(t *testing.T) {
 	}
 	l := New(sess, &recordingMinter{config: "jit"}, probe, Config{
 		Image:        "img",
-		HostProbe:    stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Footprint: 0.125}},
+		HostProbe:    stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8}},
 		Reserve:      10,
 		SettleWindow: time.Millisecond,
 		MaxRunners:   100,
@@ -132,12 +138,12 @@ func TestReactiveBurstNeverBreachesReserve(t *testing.T) {
 func TestAdmitOneSettlesThenAdmits(t *testing.T) {
 	p := &countingProbe{
 		overUntil: 2,
-		over:      HostResources{Free: map[Resource]float64{ResourceCPU: 0.0, ResourceMem: 1.0}, Footprint: 0.125},
-		ok:        HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Footprint: 0.125},
+		over:      HostResources{Free: map[Resource]float64{ResourceCPU: 0.0, ResourceMem: 1.0}, Cores: 8},
+		ok:        HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8},
 	}
 	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
 		Config{HostProbe: p, Reserve: 10, SettleWindow: time.Millisecond, MaxRunners: 100})
-	if !l.admitOne(context.Background()) {
+	if !l.admitOne(context.Background(), 1) {
 		t.Fatal("admitOne should admit once headroom returns")
 	}
 	if p.callCount() < 3 {
@@ -150,7 +156,7 @@ func TestAdmitOneSettlesThenAdmits(t *testing.T) {
 func TestAdmitOneCtxCancelUnblocks(t *testing.T) {
 	p := &countingProbe{
 		overUntil: 1 << 30, // always over the line
-		over:      HostResources{Free: map[Resource]float64{ResourceCPU: 0.0, ResourceMem: 1.0}, Footprint: 0.125},
+		over:      HostResources{Free: map[Resource]float64{ResourceCPU: 0.0, ResourceMem: 1.0}, Cores: 8},
 	}
 	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
 		Config{HostProbe: p, Reserve: 10, SettleWindow: time.Hour, MaxRunners: 100})
@@ -159,7 +165,97 @@ func TestAdmitOneCtxCancelUnblocks(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		cancel()
 	}()
-	if l.admitOne(ctx) {
+	if l.admitOne(ctx, 1) {
 		t.Fatal("admitOne must return false when the context is cancelled while over the line")
+	}
+}
+
+// heldListen runs one message of assigned jobs against an idle 8-core host
+// (budget 7 at reserve 10) and returns the provisioner that holds every job
+// until release is closed, so a test can see which jobs were admitted together.
+func heldListen(t *testing.T, jobs ...*scaleset.JobAssigned) (*labelProbe, func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	sess := &fakeSession{
+		messages: []*scaleset.RunnerScaleSetMessage{msgWithAssigned(1, len(jobs), jobs...)},
+		cancel:   cancel,
+	}
+	prov := &labelProbe{started: make(chan string, len(jobs)), release: make(chan struct{})}
+	l := New(sess, &recordingMinter{config: "jit"}, prov, Config{
+		Image:        "img",
+		HostProbe:    stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8}},
+		Reserve:      10,
+		SettleWindow: time.Millisecond,
+		MaxRunners:   100,
+	})
+	done := make(chan struct{})
+	go func() { _ = l.Listen(ctx); close(done) }()
+	return prov, func() { cancel(); prov.releaseAll(); <-done }
+}
+
+// labelProbe records the job id of each Provision as it starts and holds it
+// until release is closed.
+type labelProbe struct {
+	started chan string
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *labelProbe) Provision(ctx context.Context, req ProvisionRequest) error {
+	p.started <- req.JobID
+	select {
+	case <-p.release:
+	case <-ctx.Done():
+	}
+	return nil
+}
+
+func (p *labelProbe) releaseAll() { p.once.Do(func() { close(p.release) }) }
+
+func (p *labelProbe) next(t *testing.T, within time.Duration) (string, bool) {
+	t.Helper()
+	select {
+	case id := <-p.started:
+		return id, true
+	case <-time.After(within):
+		return "", false
+	}
+}
+
+// A cpu-cores-all job takes the whole budget, so a second one parks until the
+// first finishes: whole-host bats shards run one at a time on a host.
+func TestCoresAllJobsRunOneAtATime(t *testing.T) {
+	prov, stop := heldListen(t,
+		assigned(1, "all-a", "self-hosted", "cpu", "cpu-cores-all"),
+		assigned(2, "all-b", "self-hosted", "cpu", "cpu-cores-all"),
+	)
+	defer stop()
+	if _, ok := prov.next(t, 2*time.Second); !ok {
+		t.Fatal("the first cpu-cores-all job never started on an idle host")
+	}
+	if id, ok := prov.next(t, 150*time.Millisecond); ok {
+		t.Fatalf("job %s started beside a cpu-cores-all job", id)
+	}
+	prov.releaseAll()
+	if _, ok := prov.next(t, 2*time.Second); !ok {
+		t.Fatal("the parked cpu-cores-all job never started after the first finished")
+	}
+}
+
+// Declared cores pack up to the budget: 4 + 2 fit in 7, a further 4 waits.
+func TestDeclaredCoresPackUpToTheBudget(t *testing.T) {
+	prov, stop := heldListen(t,
+		assigned(1, "four", "cpu", "cpu-cores-4"),
+		assigned(2, "two", "cpu", "cpu-cores-2"),
+		assigned(3, "four-more", "cpu", "cpu-cores-4"),
+	)
+	defer stop()
+	for i := 0; i < 2; i++ {
+		if _, ok := prov.next(t, 2*time.Second); !ok {
+			t.Fatalf("only %d of the 2 jobs that fit (4+2 of 7 cores) started", i)
+		}
+	}
+	if id, ok := prov.next(t, 150*time.Millisecond); ok {
+		t.Fatalf("job %s started although 6 of 7 cores were committed and it declares 4", id)
 	}
 }
