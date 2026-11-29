@@ -38,6 +38,10 @@ func TestCommandHostProbeParsesProcValues(t *testing.T) {
 	if !approxEqual(h.Cores, 8) {
 		t.Errorf("Cores = %v, want 8 (nproc)", h.Cores)
 	}
+	// 8192000 KiB / 1024 / 1024 = 7.8125 GiB, the unit ram-gb-* declares in.
+	if !approxEqual(h.MemGB, 7.8125) {
+		t.Errorf("MemGB = %v, want 7.8125 (8192000 KiB)", h.MemGB)
+	}
 }
 
 // A failing / absent probe command surfaces an error so the caller can fall
@@ -117,51 +121,101 @@ func TestCoreBudget(t *testing.T) {
 	}
 }
 
-// admits charges the declared cores against the budget: a job is admitted only
-// while the cores already committed plus its own fit, CPU from loadavg keeps
-// the reserve (load the listener did not start, and undeclared heavy jobs), and
-// memory keeps the reserve. On an 8-core host at reserve 0.10 the budget is 7.
-func TestAdmitsChargesDeclaredCores(t *testing.T) {
-	full := HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8}
-	busy := HostResources{Free: map[Resource]float64{ResourceCPU: 0.05, ResourceMem: 1.0}, Cores: 8}
-	memTight := HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 0.05}, Cores: 8}
+// A job declares its RAM in GB with ram-gb-<N> or ram-gb-all (ADR-0006). No
+// declaration costs 4 GB per declared core, the ratio of GitHub's larger
+// runners and the ARC classes, so an undeclared one-core job holds 4 GB. "all"
+// and any N above the budget cost the whole budget; several take the largest.
+func TestJobRAMFromLabels(t *testing.T) {
+	const budget = 57
 	cases := []struct {
-		name            string
-		h               HostResources
-		committed, cost int
-		want            bool
+		name   string
+		labels []string
+		cores  int
+		want   int
 	}{
-		{"idle host takes a whole-budget job", full, 0, 7, true},
-		{"one-core jobs fill the budget", full, 6, 1, true},
-		{"budget full refuses", full, 7, 1, false},
-		{"a big job waits for room", full, 4, 4, false},
-		{"anything waits behind a whole-budget job", full, 7, 1, false},
-		{"loadavg over the line refuses", busy, 0, 1, false},
-		{"memory binding refuses", memTight, 0, 1, false},
+		{"no label: 4 GB per core", []string{"cpu"}, 1, 4},
+		{"no ram label scales with cores", []string{"cpu-cores-4"}, 4, 16},
+		{"declared", []string{"ram-gb-8"}, 1, 8},
+		{"declared below the default wins", []string{"cpu-cores-8", "ram-gb-2"}, 8, 2},
+		{"case-insensitive", []string{"RAM-GB-16"}, 1, 16},
+		{"all takes the budget", []string{"ram-gb-all"}, 1, budget},
+		{"above the budget clamps", []string{"ram-gb-1024"}, 1, budget},
+		{"default above the budget clamps", nil, 32, budget},
+		{"zero and garbage are ignored", []string{"ram-gb-0", "ram-gb-x"}, 2, 8},
+		{"largest declaration wins", []string{"ram-gb-4", "ram-gb-32"}, 1, 32},
 	}
 	for _, c := range cases {
-		if got := admits(c.h, c.committed, c.cost, 0.10); got != c.want {
-			t.Errorf("%s: admits(committed=%d, cost=%d) = %v, want %v", c.name, c.committed, c.cost, got, c.want)
+		if got := jobRAM(c.labels, c.cores, budget); got != c.want {
+			t.Errorf("%s: jobRAM(%v, cores=%d) = %d, want %d", c.name, c.labels, c.cores, got, c.want)
 		}
 	}
 }
 
-// admitCount reports how many MORE one-core jobs fit (the size of a job GitHub
-// has not assigned yet is unknown, so capacity assumes the default cost),
-// clamped to the ceiling.
+// The RAM budget mirrors the core budget: total GB less the reserve, floored,
+// never below one.
+func TestMemBudget(t *testing.T) {
+	cases := []struct {
+		gb, reserve float64
+		want        int
+	}{
+		{30, 0.10, 27},   // cyc-nuc: 27.0
+		{61, 0.30, 42},   // ada2000 cpu type: 42.7 -> 42
+		{123, 0.10, 110}, // kai: 110.7 -> 110
+		{0.5, 0.10, 1},   // tiny host clamps to 1
+	}
+	for _, c := range cases {
+		if got := memBudget(HostResources{MemGB: c.gb}, c.reserve); got != c.want {
+			t.Errorf("memBudget(gb=%v, reserve=%v) = %d, want %d", c.gb, c.reserve, got, c.want)
+		}
+	}
+}
+
+// admits charges declared cores and GB against both budgets: a job is admitted
+// only while what is committed plus its own size fits each budget, and the live
+// CPU and memory reserves still hold. On an 8-core, 64 GB host at reserve 0.10
+// the budgets are 7 cores and 57 GB.
+func TestAdmitsChargesDeclaredSize(t *testing.T) {
+	full := HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64}
+	busy := HostResources{Free: map[Resource]float64{ResourceCPU: 0.05, ResourceMem: 1.0}, Cores: 8, MemGB: 64}
+	memTight := HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 0.05}, Cores: 8, MemGB: 64}
+	cases := []struct {
+		name            string
+		h               HostResources
+		committed, cost jobSize
+		want            bool
+	}{
+		{"idle host takes a whole-host job", full, jobSize{}, jobSize{7, 57}, true},
+		{"one-core jobs fill the core budget", full, jobSize{6, 24}, jobSize{1, 4}, true},
+		{"core budget full refuses", full, jobSize{7, 28}, jobSize{1, 4}, false},
+		{"a big job waits for cores", full, jobSize{4, 16}, jobSize{4, 16}, false},
+		{"RAM budget binds before cores", full, jobSize{1, 32}, jobSize{1, 32}, false},
+		{"RAM just fits", full, jobSize{1, 25}, jobSize{1, 32}, true},
+		{"loadavg over the line refuses", busy, jobSize{}, jobSize{1, 4}, false},
+		{"memory reserve refuses", memTight, jobSize{}, jobSize{1, 4}, false},
+	}
+	for _, c := range cases {
+		if got := admits(c.h, c.committed, c.cost, 0.10); got != c.want {
+			t.Errorf("%s: admits(committed=%v, cost=%v) = %v, want %v", c.name, c.committed, c.cost, got, c.want)
+		}
+	}
+}
+
+// admitCount reports how many MORE default-size jobs (1 core, 4 GB) fit: a
+// job's declared size is only known once GitHub assigns it. Clamped to the
+// ceiling.
 func TestAdmitCountStopsAtBudgetAndCeiling(t *testing.T) {
-	full := HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8}
-	if got := admitCount(full, 0, 0.10, 100); got != 7 {
+	full := HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64}
+	if got := admitCount(full, jobSize{}, 0.10, 100); got != 7 {
 		t.Errorf("admitCount idle = %d, want 7", got)
 	}
-	if got := admitCount(full, 0, 0.10, 3); got != 3 {
+	if got := admitCount(full, jobSize{}, 0.10, 3); got != 3 {
 		t.Errorf("admitCount clamped to ceiling = %d, want 3", got)
 	}
-	if got := admitCount(full, 6, 0.10, 100); got != 1 {
+	if got := admitCount(full, jobSize{6, 24}, 0.10, 100); got != 1 {
 		t.Errorf("admitCount one core left = %d, want 1", got)
 	}
-	if got := admitCount(full, 7, 0.10, 100); got != 0 {
-		t.Errorf("admitCount budget full = %d, want 0", got)
+	if got := admitCount(full, jobSize{1, 50}, 0.10, 100); got != 1 {
+		t.Errorf("admitCount 7 GB left = %d, want 1 (RAM binds)", got)
 	}
 }
 
