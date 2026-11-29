@@ -37,6 +37,10 @@ type stubAdmin struct {
 	deleteErr error
 
 	nextID int
+
+	// updateIgnoresLabels mimics GitHub: an update returns success but keeps
+	// the labels the scale set was created with.
+	updateIgnoresLabels bool
 }
 
 func newStubAdmin() *stubAdmin {
@@ -107,7 +111,9 @@ func (s *stubAdmin) UpdateRunnerScaleSet(_ context.Context, id int, set *scalese
 	for _, live := range s.sets {
 		if live.ID == id {
 			s.updated = append(s.updated, id)
-			live.Labels = set.Labels
+			if !s.updateIgnoresLabels {
+				live.Labels = set.Labels
+			}
 			made := *live
 			return &made, nil
 		}
@@ -792,5 +798,37 @@ func TestSyncScaleSetLabelsMissingSetErrors(t *testing.T) {
 	}
 	if len(admin.created) != 0 {
 		t.Error("sync must not create a scale set")
+	}
+}
+
+// GitHub accepts a label update but keeps the labels a scale set was created
+// with. sync-labels must not report success then: it reads the labels back and
+// fails, naming delete and create as the way to change them.
+func TestSyncScaleSetLabelsFailsWhenGitHubKeepsTheOldLabels(t *testing.T) {
+	admin := newStubAdmin()
+	admin.updateIgnoresLabels = true
+	admin.seed(42, 1, "gpu-runners", "self-hosted", "linux")
+
+	_, err := SyncScaleSetLabels(context.Background(), admin, gpuType(), "")
+	if err == nil {
+		t.Fatal("an update that left the labels unchanged must be an error")
+	}
+	if !strings.Contains(err.Error(), "delete") || !strings.Contains(err.Error(), "create") {
+		t.Errorf("error %q should name delete and create as the fix", err)
+	}
+}
+
+// GitHub reports system labels capitalised (Linux, X64), so labels that differ
+// only in case already match and issue no update.
+func TestSyncScaleSetLabelsIgnoresCase(t *testing.T) {
+	admin := newStubAdmin()
+	admin.seed(42, 1, "gpu-runners", "self-hosted", "Linux", "GPU")
+
+	res, err := SyncScaleSetLabels(context.Background(), admin, gpuType(), "")
+	if err != nil {
+		t.Fatalf("SyncScaleSetLabels: %v", err)
+	}
+	if len(admin.updated) != 0 || !res.LabelsMatch {
+		t.Errorf("updated = %v, LabelsMatch = %v; want no update and a match", admin.updated, res.LabelsMatch)
 	}
 }
