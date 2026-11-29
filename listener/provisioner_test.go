@@ -342,3 +342,39 @@ func TestContainerProvisionerUnpinnedGPUEnv(t *testing.T) {
 		})
 	}
 }
+
+// A pinned job (#185) passes the card's total VRAM in whole GiB, floored, so
+// the job can compute its share; an unpinned job exports it EMPTY so an
+// inherited value never leaks into the container.
+func TestContainerProvisionerPassesVRAMTotalAsEnv(t *testing.T) {
+	t.Setenv("RUNNER_VRAM_TOTAL_GB", "99")
+	capFile := filepath.Join(t.TempDir(), "env")
+	script := writeScript(t, "#!/usr/bin/env bash\n"+
+		"printf 'TOTAL=[%s]\\n' \"${RUNNER_VRAM_TOTAL_GB-<unset>}\" > '"+capFile+"'\n")
+	p := &ContainerProvisioner{Script: script}
+	for _, tc := range []struct {
+		name    string
+		request ProvisionRequest
+		want    string
+	}{
+		// 32607 MiB / 1024 = 31.84 GiB, floored to 31.
+		{name: "pinned", request: ProvisionRequest{GPU: 1, VRAMGB: 8, VRAMTotalMiB: 32607}, want: "TOTAL=[31]"},
+		{name: "CPU", request: ProvisionRequest{GPU: -1, VRAMTotalMiB: 32607}, want: "TOTAL=[]"},
+		{name: "VRAM fallback", request: ProvisionRequest{GPU: -1, GPUFallback: true}, want: "TOTAL=[]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := tc.request
+			req.JobID, req.Image, req.EncodedJITConfig = "job", "img", "ENC"
+			if err := p.Provision(context.Background(), req); err != nil {
+				t.Fatalf("Provision: %v", err)
+			}
+			got, err := os.ReadFile(capFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.TrimSpace(string(got)) != tc.want {
+				t.Errorf("env = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

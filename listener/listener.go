@@ -109,6 +109,9 @@ type ProvisionRequest struct {
 	// VRAMGB is the VRAM, in GiB, charged for the job on that GPU; 0 when
 	// not pinned. Recorded in the job's ledger record.
 	VRAMGB int64
+	// VRAMTotalMiB is the total memory, in MiB, of the card the job is
+	// pinned to (#185); 0 when not pinned.
+	VRAMTotalMiB int64
 }
 
 // Provisioner runs one ephemeral job in a throwaway container. The production

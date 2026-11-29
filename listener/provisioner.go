@@ -47,6 +47,7 @@ type ContainerProvisioner struct {
 //	RUNNER_JOB_WORKDIR       absolute same-path work folder or explicit empty (off)
 //	RUNNER_GPU                GPU index a vram job is pinned to, or explicit empty
 //	RUNNER_VRAM_GB            VRAM GiB charged for the pinned job, "unknown" for unpinned VRAM mode, or empty
+//	RUNNER_VRAM_TOTAL_GB      whole GiB of the pinned card (floored), or explicit empty (#185)
 //
 // The script's stdout/stderr are inherited so the container's job log streams
 // straight through, and a non-zero exit becomes a non-nil error so the listener
@@ -94,9 +95,11 @@ func (c *ContainerProvisioner) Provision(ctx context.Context, req ProvisionReque
 	}
 	// A job pinned to a GPU (#180) passes its index and charged VRAM; an
 	// unpinned one exports both EMPTY so nothing inherited pins it.
-	gpu, vram := "", ""
+	gpu, vram, vramTotal := "", "", ""
 	if req.VRAMGB > 0 && req.GPU >= 0 {
 		gpu, vram = strconv.Itoa(req.GPU), strconv.FormatInt(req.VRAMGB, 10)
+		// The card total in whole GiB, floored (#185).
+		vramTotal = strconv.FormatInt(req.VRAMTotalMiB/1024, 10)
 	} else if req.GPUFallback {
 		vram = "unknown"
 	}
@@ -104,6 +107,7 @@ func (c *ContainerProvisioner) Provision(ctx context.Context, req ProvisionReque
 		"RUNNER_DEVICES="+strings.Join(req.Devices, " "),
 		"RUNNER_GPU="+gpu,
 		"RUNNER_VRAM_GB="+vram,
+		"RUNNER_VRAM_TOTAL_GB="+vramTotal,
 		"RUNNER_RUNTIME="+req.Runtime,
 		"RUNNER_BUILD_TOOL="+req.BuildTool,
 		"RUNNER_DOCKER_SOCKET="+req.DockerSocket,

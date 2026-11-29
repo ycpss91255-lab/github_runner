@@ -11,7 +11,9 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The charged VRAM reaches the gpu job container** (#185): the container
   engine argv carries `RUNNER_VRAM_GB` (the charged GiB, or `unknown` for an
   unpinned fail-safe job) and `RUNNER_VRAM_TOTAL_GB` (the card GiB) when set.
-  Neither is written to the JIT env-file; a cpu job gets neither.
+  Neither is written to the JIT env-file; a cpu job gets neither. The
+  listener provisioner exports `RUNNER_VRAM_TOTAL_GB` (the pinned card's
+  total, floored to whole GiB; empty otherwise).
 - **GPU jobs declare their VRAM and share a GPU** (ADR-0007, #180): a gpu type
   with `concurrency: mode: vram` admits a job that adds `vram-gb-<N>` or
   `vram-gb-all` to `runs-on` on the first GPU where the committed VRAM plus its
