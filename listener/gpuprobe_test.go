@@ -39,24 +39,24 @@ func (p *switchGPUProbe) set(gpus []GPU, err error) {
 // Worked literals for the two GPU models in the fleet (#180): an RTX 5090
 // reports 32607 MiB, an RTX 2000 Ada 16380 MiB.
 func rtx5090(index int, usedMiB int64) GPU {
-	return GPU{Index: index, TotalMiB: 32607, UsedMiB: usedMiB, FreeMiB: 32607 - usedMiB}
+	return GPU{Index: index, Minor: index, TotalMiB: 32607, UsedMiB: usedMiB, FreeMiB: 32607 - usedMiB}
 }
 
 func rtx2000(index int, usedMiB int64) GPU {
-	return GPU{Index: index, TotalMiB: 16380, UsedMiB: usedMiB, FreeMiB: 16380 - usedMiB}
+	return GPU{Index: index, Minor: index, TotalMiB: 16380, UsedMiB: usedMiB, FreeMiB: 16380 - usedMiB}
 }
 
-// CommandGPUProbe reads one `gpu <index> <total_mib> <used_mib> <free_mib>`
+// CommandGPUProbe reads one `gpu <index> <minor> <total_mib> <used_mib> <free_mib>`
 // line per GPU from a thin shell-out (listener/gpu-probe.sh, ADR-0003) and
 // returns them as GPUs; Go does the math.
 func TestCommandGPUProbeParsesPerGPULines(t *testing.T) {
-	stub := writeExec(t, "#!/usr/bin/env bash\nprintf 'gpu 0 32607 1024 31583\\ngpu 1 16380 0 16380\\n'\n")
+	stub := writeExec(t, "#!/usr/bin/env bash\nprintf 'gpu 0 4 32607 1024 31583\\ngpu 1 0 16380 0 16380\\n'\n")
 	gpus, err := CommandGPUProbe{Name: stub}.Probe(context.Background())
 	if err != nil {
 		t.Fatalf("Probe error: %v", err)
 	}
 	want := []GPU{
-		{Index: 0, TotalMiB: 32607, UsedMiB: 1024, FreeMiB: 31583},
+		{Index: 0, Minor: 4, TotalMiB: 32607, UsedMiB: 1024, FreeMiB: 31583},
 		{Index: 1, TotalMiB: 16380, UsedMiB: 0, FreeMiB: 16380},
 	}
 	if len(gpus) != len(want) {
@@ -75,14 +75,18 @@ func TestCommandGPUProbeErrors(t *testing.T) {
 	cases := map[string]string{
 		"command fails":     "#!/usr/bin/env bash\nexit 1\n",
 		"no GPUs":           "#!/usr/bin/env bash\nexit 0\n",
-		"too few fields":    "#!/usr/bin/env bash\nprintf 'gpu 0 32607 1024\\n'\n",
-		"too many fields":   "#!/usr/bin/env bash\nprintf 'gpu 0 32607 1024 31583 9\\n'\n",
+		"too few fields":    "#!/usr/bin/env bash\nprintf 'gpu 0 4 32607 1024\\n'\n",
+		"too many fields":   "#!/usr/bin/env bash\nprintf 'gpu 0 4 32607 1024 31583 9\\n'\n",
 		"wrong tag":         "#!/usr/bin/env bash\nprintf 'cpu 0 32607 1024 31583\\n'\n",
-		"non-numeric value": "#!/usr/bin/env bash\nprintf 'gpu 0 32607 N/A 31583\\n'\n",
-		"non-numeric index": "#!/usr/bin/env bash\nprintf 'gpu x 32607 1024 31583\\n'\n",
-		"zero total":        "#!/usr/bin/env bash\nprintf 'gpu 0 0 0 0\\n'\n",
-		"negative total":    "#!/usr/bin/env bash\nprintf 'gpu 0 -1 0 0\\n'\n",
-		"one bad of two":    "#!/usr/bin/env bash\nprintf 'gpu 0 32607 1024 31583\\ngpu 1 16380 x 16380\\n'\n",
+		"non-numeric value": "#!/usr/bin/env bash\nprintf 'gpu 0 4 32607 N/A 31583\\n'\n",
+		"non-numeric index": "#!/usr/bin/env bash\nprintf 'gpu x 4 32607 1024 31583\\n'\n",
+		"zero total":        "#!/usr/bin/env bash\nprintf 'gpu 0 4 0 0 0\\n'\n",
+		"negative total":    "#!/usr/bin/env bash\nprintf 'gpu 0 4 -1 0 0\\n'\n",
+		"negative used":     "#!/usr/bin/env bash\nprintf 'gpu 0 4 32607 -1 31583\\n'\n",
+		"oversized free":    "#!/usr/bin/env bash\nprintf 'gpu 0 4 32607 0 40000\\n'\n",
+		"duplicate index":   "#!/usr/bin/env bash\nprintf 'gpu 0 4 32607 0 32607\\ngpu 0 0 16380 0 16380\\n'\n",
+		"duplicate minor":   "#!/usr/bin/env bash\nprintf 'gpu 0 4 32607 0 32607\\ngpu 1 4 16380 0 16380\\n'\n",
+		"one bad of two":    "#!/usr/bin/env bash\nprintf 'gpu 0 4 32607 1024 31583\\ngpu 1 0 16380 x 16380\\n'\n",
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -113,6 +117,8 @@ func TestJobVRAMFromLabels(t *testing.T) {
 		{"largest declaration wins", []string{"vram-gb-2", "vram-gb-8", "vram-gb-4"}, 8},
 		{"zero is ignored", []string{"vram-gb-0"}, budget},
 		{"garbage is ignored", []string{"vram-gb-eight", "vram-gb-", "vram-gb-2x"}, budget},
+		{"unsupported sizes are ignored", []string{"vram-gb-3", "vram-gb-12", "vram-gb-2"}, 2},
+		{"all wins over a numeric label", []string{"vram-gb-8", "VRAM-GB-ALL"}, budget},
 		{"garbage beside a value", []string{"vram-gb-x", "vram-gb-2"}, 2},
 		{"cpu size labels do not count", []string{"cpu-cores-4", "ram-gb-8"}, budget},
 	}
@@ -123,8 +129,7 @@ func TestJobVRAMFromLabels(t *testing.T) {
 	}
 }
 
-// The VRAM budget of one GPU is its total less the reserve, floored to whole
-// GiB and never below one.
+// The VRAM budget of one GPU is its total less the reserve, floored to whole GiB.
 func TestVRAMBudget(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -136,7 +141,7 @@ func TestVRAMBudget(t *testing.T) {
 		{"RTX 2000 Ada at 20%", rtx2000(0, 0), 0.20, 12}, // 15.996 GiB * 0.8 = 12.79
 		{"RTX 5090 at 30%", rtx5090(0, 0), 0.30, 22},     // 31.84 * 0.7 = 22.29
 		{"exact 10 GiB at 20%", GPU{TotalMiB: 10240}, 0.20, 8},
-		{"tiny GPU floors to one", GPU{TotalMiB: 1024}, 0.20, 1},
+		{"tiny GPU floors to zero", GPU{TotalMiB: 1024}, 0.20, 0},
 	}
 	for _, c := range cases {
 		if got := vramBudget(c.g, c.reserve); got != c.want {
@@ -173,16 +178,17 @@ func TestPickGPU(t *testing.T) {
 		{"lowest index first, whatever the order", []GPU{rtx5090(1, 0), rtx5090(0, 0)}, nil, 4, true, 0, 4},
 		{"above one GPU's budget is that whole GPU", []GPU{rtx2000(0, 0), rtx5090(1, 0)}, nil, 16, true, 0, 12},
 		{"falls through to the larger GPU", []GPU{rtx2000(0, 0), rtx5090(1, 0)}, map[int]int64{0: 4}, 16, true, 1, 16},
+		{"zero budget refuses even a whole GPU job", []GPU{{TotalMiB: 1024, FreeMiB: 1024}}, nil, whole, false, 0, 0},
 		{"no GPUs", nil, nil, 1, false, 0, 0},
 	}
 	for _, c := range cases {
 		gpu, gb, ok := pickGPU(c.gpus, c.committed, c.declared, reserve)
 		if ok != c.wantOK {
-			t.Errorf("%s: ok = %v, want %v (gpu %d, gb %d)", c.name, ok, c.wantOK, gpu, gb)
+			t.Errorf("%s: ok = %v, want %v (gpu %d, gb %d)", c.name, ok, c.wantOK, gpu.Index, gb)
 			continue
 		}
-		if ok && (gpu != c.wantGPU || gb != c.wantGB) {
-			t.Errorf("%s: pickGPU = (gpu %d, %d GiB), want (gpu %d, %d GiB)", c.name, gpu, gb, c.wantGPU, c.wantGB)
+		if ok && (gpu.Index != c.wantGPU || gb != c.wantGB) {
+			t.Errorf("%s: pickGPU = (gpu %d, %d GiB), want (gpu %d, %d GiB)", c.name, gpu.Index, gb, c.wantGPU, c.wantGB)
 		}
 	}
 }
@@ -192,12 +198,12 @@ func TestPickGPU(t *testing.T) {
 // leaves the list untouched.
 func TestGPUDevicesKeepsOnlyTheChosenGPU(t *testing.T) {
 	devices := []string{
-		"/dev/nvidia0", "/dev/nvidia1", "/dev/nvidia10",
+		"/dev/nvidia0", "/dev/nvidia1:/dev/nvidia1:r", "/dev/nvidia10:/dev/nvidia10:r",
 		"/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools", "/dev/nvidia-modeset",
 		"/dev/dri/card0",
 	}
 	got := gpuDevices(devices, 1)
-	want := []string{"/dev/nvidia1", "/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools", "/dev/nvidia-modeset", "/dev/dri/card0"}
+	want := []string{"/dev/nvidia1:/dev/nvidia1:r", "/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools", "/dev/nvidia-modeset", "/dev/dri/card0"}
 	if !equalStrings(got, want) {
 		t.Errorf("gpuDevices(.., 1) = %v, want %v", got, want)
 	}

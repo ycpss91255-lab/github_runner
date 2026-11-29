@@ -113,9 +113,9 @@ runner_types:
     # and pin that digest instead.
     # actions-runner 2.338.2
     image: ghcr.io/ycpss91255-lab/gpu-runner@sha256:2846d90a90e9e9bc7b4baecd856600445786d9bd2af63297ebd167910e467cd8
-    # List every /dev/nvidia<N> on the host: a job pinned to GPU N is handed
-    # only /dev/nvidia<N> (plus the shared control nodes) and
-    # NVIDIA_VISIBLE_DEVICES=<N>.
+    # List every /dev/nvidia<minor> on the host. A pinned job receives the
+    # node matching its GPU minor, plus the shared control nodes.
+    # NVIDIA_VISIBLE_DEVICES is set to the GPU index.
     devices:
       - /dev/nvidia0
       - /dev/nvidiactl
@@ -125,7 +125,8 @@ runner_types:
     # sets no daemonless build_tool. Enabling the socket is ROOT-EQUIVALENT on
     # the host: enable only for trusted jobs (ADR-0011 approval gate).
     # docker_socket: /var/run/docker.sock
-    # If nvidia-smi fails, admission falls back to one whole-GPU job per GPU.
+    # If nvidia-smi fails, admit one whole-GPU job per known GPU, or one
+    # unpinned job total before the first good reading.
     concurrency:
       mode: vram
       reserve: 20
