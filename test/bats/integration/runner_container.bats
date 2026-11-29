@@ -483,3 +483,16 @@ teardown() { rm -rf "${FAKE_RH}" "${STUB}"; }
   [ -n "${image_line}" ]
   [ "${pin_line}" -lt "${image_line}" ]
 }
+
+# --- #185 the charged VRAM reaches the job container ---
+
+@test "runner_container_run passes RUNNER_VRAM_GB and RUNNER_VRAM_TOTAL_GB as engine env (#185)" {
+  make_cli docker
+  RUNNER_GPU=1 RUNNER_VRAM_GB=8 RUNNER_VRAM_TOTAL_GB=32 RUNNER_RUNTIME=nvidia \
+    run runner_container_run "${RUNNER_DIR}" ENC my/image:tag
+  [ "${status}" -eq 0 ]
+  grep -A1 -xF -- '--env' "${CAP}" | grep -qxF -- 'RUNNER_VRAM_GB=8'
+  grep -A1 -xF -- '--env' "${CAP}" | grep -qxF -- 'RUNNER_VRAM_TOTAL_GB=32'
+  # The budget is an engine flag, never part of the credential env-file.
+  ! grep -qF -- 'RUNNER_VRAM_' "${ENVCAP}"
+}

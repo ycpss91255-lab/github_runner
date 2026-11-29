@@ -72,6 +72,10 @@
 # non-empty value adds `--env NVIDIA_VISIBLE_DEVICES=<index>` to override it.
 # EMPTY (every cpu job, and the GPU fail-safe) adds nothing.
 : "${RUNNER_GPU:=}"
+# #185: charged VRAM (GiB or "unknown") and the card total (GiB), passed to the
+# job container as RUNNER_VRAM_GB / RUNNER_VRAM_TOTAL_GB; empty adds no flag.
+: "${RUNNER_VRAM_GB:=}"
+: "${RUNNER_VRAM_TOTAL_GB:=}"
 
 # The runner's home INSIDE the image: where the bundled actions/runner (run.sh,
 # config.sh, bin/) lives and where the job runs from. Both the self-built images
@@ -244,6 +248,14 @@ runner_container_run() {
   local -a gpu_args=()
   if [[ -n "${RUNNER_GPU}" ]]; then
     gpu_args=(--env "NVIDIA_VISIBLE_DEVICES=${RUNNER_GPU}")
+  fi
+  # Charged VRAM budget and card total (#185): engine flags on the argv, never
+  # the env-file. Independent of RUNNER_GPU so "unknown" (unpinned) is delivered.
+  if [[ -n "${RUNNER_VRAM_GB}" ]]; then
+    gpu_args+=(--env "RUNNER_VRAM_GB=${RUNNER_VRAM_GB}")
+  fi
+  if [[ -n "${RUNNER_VRAM_TOTAL_GB}" ]]; then
+    gpu_args+=(--env "RUNNER_VRAM_TOTAL_GB=${RUNNER_VRAM_TOTAL_GB}")
   fi
   # Deliver the single-use JIT credential to the container OFF the host argv
   # (#136, restores the ADR-0003 invariant). Splicing `--jitconfig "${encoded}"`
