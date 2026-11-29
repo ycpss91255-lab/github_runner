@@ -198,12 +198,23 @@ func jobSizeOf(labels []string) jobSize {
 // coreBudget is how many cores jobs may declare at once: the host's cores less
 // the reserve, floored, and never below one so a small host still runs a job.
 func coreBudget(h HostResources, reserve float64) int {
-	return max(1, int(math.Floor(h.Cores*(1-reserve)+1e-9)))
+	return reserveBudget(h.Cores, reserve)
 }
 
 // memBudget is the same for RAM, in GiB.
 func memBudget(h HostResources, reserve float64) int {
-	return max(1, int(math.Floor(h.MemGB*(1-reserve)+1e-9)))
+	return reserveBudget(h.MemGB, reserve)
+}
+
+// floatSlack absorbs float rounding in the reserve arithmetic, so a figure that
+// is exactly on a boundary (e.g. 0.8 * 10 cores) is not floored one below it.
+const floatSlack = 1e-9
+
+// reserveBudget is the whole units of total left once the reserve fraction is
+// kept free, floored, and never below one: the shared shape of every
+// per-resource budget (cores, RAM GiB, and per-GPU VRAM GiB).
+func reserveBudget(total, reserve float64) int {
+	return max(1, int(math.Floor(total*(1-reserve)+floatSlack)))
 }
 
 // clampSize bounds a declared size to the host's budgets, so a job declaring

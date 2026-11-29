@@ -114,6 +114,15 @@ func (c Concurrency) VRAMShared() bool {
 	return c.Mode == concurrencyVRAM
 }
 
+// reserveFloor is the lowest explicit Reserve this mode accepts: the stricter
+// VRAM floor for mode: vram, the cpu/RAM floor otherwise.
+func (c Concurrency) reserveFloor() int {
+	if c.VRAMShared() {
+		return minVRAMReservePercent
+	}
+	return minReservePercent
+}
+
 const (
 	concurrencyAuto = "auto"
 	concurrencyVRAM = "vram"
@@ -283,11 +292,7 @@ func validateConcurrency(c Concurrency) error {
 	default:
 		return fmt.Errorf("unknown concurrency mode %q (want auto, vram, or empty for reactive live-admission)", c.Mode)
 	}
-	floor := minReservePercent
-	if c.VRAMShared() {
-		floor = minVRAMReservePercent
-	}
-	if c.Reserve != 0 && c.Reserve < floor {
+	if floor := c.reserveFloor(); c.Reserve != 0 && c.Reserve < floor {
 		return fmt.Errorf("concurrency reserve is upward-only, minimum %d for mode %q (got %d)", floor, c.Mode, c.Reserve)
 	}
 	return nil

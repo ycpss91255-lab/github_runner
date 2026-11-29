@@ -109,8 +109,7 @@ func jobVRAM(labels []string, budget int) int {
 // vramBudget is how many GiB jobs may declare at once on one GPU: its total
 // less the reserve, floored, and never below one.
 func vramBudget(g GPU, reserve float64) int {
-	totalGiB := float64(g.TotalMiB) / 1024
-	return max(1, int(math.Floor(totalGiB*(1-reserve)+1e-9)))
+	return reserveBudget(float64(g.TotalMiB)/1024, reserve)
 }
 
 // pickGPU returns the lowest-index GPU that can take a job declaring declared
@@ -127,7 +126,7 @@ func pickGPU(gpus []GPU, committed map[int]int64, declared int64, reserve float6
 		if committed[g.Index]+cost > budget {
 			continue
 		}
-		if float64(g.FreeMiB)/float64(g.TotalMiB)+1e-9 < reserve {
+		if float64(g.FreeMiB)/float64(g.TotalMiB)+floatSlack < reserve {
 			continue
 		}
 		return g.Index, cost, true
