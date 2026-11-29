@@ -309,11 +309,15 @@ listener_ensure_engine_access() {
 # systemd requires the writable directory to exist before starting the unit.
 # Own the shared parent too so the service user can traverse it. Avoid
 # recursive ownership changes because jobs and other types already live here.
+# The unit's HOME is a private subdir of the runner home (#186): the docker CLI
+# needs a HOME it can read, and SEC-3 refuses HOME==RUNNER_HOME.
 listener_ensure_work_root() {
-  local user=$1 parent="${LISTENER_PREFIX}/runners"
+  local user=$1 parent="${LISTENER_PREFIX}/runners" home="${LISTENER_RUNNER_HOME}/home"
   install -d -m 0750 "${parent}" "${LISTENER_RUNNER_HOME}" "${LISTENER_WORK_ROOT}"
   _chown "${user}:${user}" "${parent}" "${LISTENER_RUNNER_HOME}" "${LISTENER_WORK_ROOT}"
-  echo "  work root:        ${LISTENER_WORK_ROOT} (owned by ${user})"
+  install -d -m 0700 "${home}"
+  _chown "${user}:${user}" "${home}"
+  echo "  work root:        ${LISTENER_WORK_ROOT}, home ${home} (owned by ${user})"
 }
 
 # --- the environment file (the secret) --------------------------------------
