@@ -109,6 +109,9 @@ type ProvisionRequest struct {
 	// VRAMGB is the VRAM, in GiB, charged for the job on that GPU; 0 when
 	// not pinned. Recorded in the job's ledger record.
 	VRAMGB int64
+	// VRAMTotalMiB is the total memory, in MiB, of the card the job is
+	// pinned to (#185); 0 when not pinned.
+	VRAMTotalMiB int64
 }
 
 // Provisioner runs one ephemeral job in a throwaway container. The production
@@ -525,10 +528,10 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 			return nil
 		}
 
-		gpu, minor, vramGB := -1, -1, int64(0)
+		gpu, minor, vramGB, vramTotalMiB := -1, -1, int64(0), int64(0)
 		if l.gpuProbe != nil {
 			var ok bool
-			gpu, minor, vramGB, ok = l.admitGPU(ctx, labels)
+			gpu, minor, vramGB, vramTotalMiB, ok = l.admitGPU(ctx, labels)
 			if !ok || ctx.Err() != nil {
 				<-l.sem
 				return nil
@@ -566,6 +569,7 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 				GPU:          gpu,
 				GPUFallback:  l.gpuProbe != nil && gpu < 0,
 				VRAMGB:       vramGB,
+				VRAMTotalMiB: vramTotalMiB,
 			},
 		}
 		if l.cfg.DockerSocket != "" {
@@ -924,7 +928,10 @@ func (l *Listener) committedSize() jobSize {
 // admitGPU is the per-job shared-GPU gate (#180, ADR-0007): it blocks until a
 // GPU can take the job's declared VRAM (pickGPU), re-probing after the settle
 // window while none can, and returns the GPU index, device minor and GiB to
-// charge there. It returns false only when the context is cancelled.
+// charge there, plus that card's total MiB (#185; 0 when not pinned). The total
+// is taken from the selected reading under the same lock, never looked up later
+// in a snapshot the capacity reporter may have replaced. It returns false only
+// when the context is cancelled.
 //
 // It fails safe when the probe errors: whole-GPU, one job per GPU, over the
 // last good GPU list (only a GPU with nothing committed takes a job, charged
@@ -932,7 +939,7 @@ func (l *Listener) committedSize() jobSize {
 // flight, and the unpinned job holds the host until it exits.
 // Run serializes dispatch, so only releases can change commitments between
 // this selection and chargeGPU.
-func (l *Listener) admitGPU(ctx context.Context, labels []string) (gpu, minor int, gb int64, ok bool) {
+func (l *Listener) admitGPU(ctx context.Context, labels []string) (gpu, minor int, gb, totalMiB int64, ok bool) {
 	for {
 		want := int64(jobVRAM(labels, int(wholeGPU)))
 		gpus, err := l.gpuProbe.Probe(ctx)
@@ -947,18 +954,19 @@ func (l *Listener) admitGPU(ctx context.Context, labels []string) (gpu, minor in
 			case len(gpus) > 0:
 				selected, cost, fits := pickGPU(gpus, l.committedVRAM, want, l.reserve)
 				gpu, minor, gb, ok = selected.Index, selected.Minor, cost, fits
+				totalMiB = selected.TotalMiB
 			case l.inFlight.Load() == 0:
 				gpu, minor, ok = -1, -1, true
 			}
 		}
 		l.vramMu.Unlock()
 		if ok {
-			return gpu, minor, gb, true
+			return gpu, minor, gb, totalMiB, true
 		}
 		select {
 		case <-time.After(l.settle):
 		case <-ctx.Done():
-			return 0, 0, 0, false
+			return 0, 0, 0, 0, false
 		}
 	}
 }

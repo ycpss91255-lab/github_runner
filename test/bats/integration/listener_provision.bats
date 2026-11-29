@@ -665,3 +665,39 @@ EOF2
   [ "${status}" -eq 0 ]
   grep -q $'gpu_used_peak_mib=\tvram_peak_scope=unavailable' "${RUNNER_HISTORY_LEDGER}"
 }
+
+# The charged VRAM reaches the job container (#185): both vars are engine flags
+# placed before the image; an unpinned job gets only "unknown"; a cpu job none.
+# Argv is one token per line in ${CAP}; the image is the last positional "img".
+
+vram_env_before_image() {
+  awk -v want="$1" '
+    !done && $0 == "img" { done = 1 }
+    !done && prev == "--env" && $0 == want { found = 1 }
+    { prev = $0 }
+    END { exit (found && done) ? 0 : 1 }
+  ' "${CAP}"
+}
+
+@test "provision-job.sh passes RUNNER_VRAM_GB and RUNNER_VRAM_TOTAL_GB to the engine argv (#185)" {
+  make_nvidia_smi 1024
+  RUNNER_GPU=1 RUNNER_VRAM_GB=8 RUNNER_VRAM_TOTAL_GB=31 \
+    run "${SCRIPT}" job-vramenv "$(jit_file ENC)" img
+  [ "${status}" -eq 0 ]
+  vram_env_before_image 'RUNNER_VRAM_GB=8'
+  vram_env_before_image 'RUNNER_VRAM_TOTAL_GB=31'
+}
+
+@test "provision-job.sh passes only an unknown budget for an unpinned job and nothing for a cpu job (#185)" {
+  RUNNER_GPU='' RUNNER_VRAM_GB=unknown RUNNER_VRAM_TOTAL_GB='' \
+    run "${SCRIPT}" job-vramunk "$(jit_file ENC)" img
+  [ "${status}" -eq 0 ]
+  vram_env_before_image 'RUNNER_VRAM_GB=unknown'
+  [ "$(grep -c '^RUNNER_VRAM_' "${CAP}")" -eq 1 ]
+  rm -f "${CAP}"
+  RUNNER_GPU='' RUNNER_VRAM_GB='' RUNNER_VRAM_TOTAL_GB='' \
+    run "${SCRIPT}" job-vramcpu "$(jit_file ENC)" img
+  [ "${status}" -eq 0 ]
+  [ -s "${CAP}" ]
+  ! grep -q '^RUNNER_VRAM_' "${CAP}" || return 1
+}

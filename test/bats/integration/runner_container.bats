@@ -483,3 +483,67 @@ teardown() { rm -rf "${FAKE_RH}" "${STUB}"; }
   [ -n "${image_line}" ]
   [ "${pin_line}" -lt "${image_line}" ]
 }
+
+# --- #185 the charged VRAM reaches the job container ---
+
+# True when NAME=VALUE is the value of an `--env` flag that sits BEFORE the
+# image on the engine argv (a pair after the image is a command arg, not env).
+engine_env_before_image() {
+  awk -v want="$1" -v img='my/image:tag' '
+    !done && $0 == img { done = 1 }
+    !done && prev == "--env" && $0 == want { found = 1 }
+    { prev = $0 }
+    END { exit (found && done) ? 0 : 1 }
+  ' "${CAP}"
+}
+
+# True when no argv token starts with RUNNER_VRAM_ (anywhere on the argv).
+no_vram_env_on_argv() { ! grep -q '^RUNNER_VRAM_' "${CAP}"; }
+
+@test "runner_container_run passes RUNNER_VRAM_GB and RUNNER_VRAM_TOTAL_GB as engine env (#185)" {
+  make_cli docker
+  RUNNER_GPU=1 RUNNER_VRAM_GB=8 RUNNER_VRAM_TOTAL_GB=32 RUNNER_RUNTIME=nvidia \
+    run runner_container_run "${RUNNER_DIR}" ENC my/image:tag
+  [ "${status}" -eq 0 ]
+  engine_env_before_image 'RUNNER_VRAM_GB=8'
+  engine_env_before_image 'RUNNER_VRAM_TOTAL_GB=32'
+  # The budget is an engine flag, never part of the credential env-file; the
+  # env-file capture must exist and hold the JIT key first (not just be empty).
+  [ -s "${ENVCAP}" ]
+  [ "$(head -n1 "${ENVCAP}")" = 'ACTIONS_RUNNER_INPUT_JITCONFIG=ENC' ]
+  ! grep -qF -- 'RUNNER_VRAM_' "${ENVCAP}" || return 1
+}
+
+@test "runner_container_run gives an unknown budget and no card total (#185)" {
+  make_cli docker
+  RUNNER_VRAM_GB=unknown RUNNER_VRAM_TOTAL_GB=32 \
+    run runner_container_run "${RUNNER_DIR}" ENC my/image:tag
+  [ "${status}" -eq 0 ]
+  engine_env_before_image 'RUNNER_VRAM_GB=unknown'
+  ! grep -qxF -- 'RUNNER_VRAM_TOTAL_GB=32' "${CAP}" || return 1
+  [ "$(grep -c '^RUNNER_VRAM_' "${CAP}")" -eq 1 ]
+}
+
+@test "runner_container_run adds no RUNNER_VRAM_ flag when the budget is unset or empty (#185)" {
+  make_cli docker
+  # CAP is append-only, so each invocation starts from an empty capture and
+  # must itself write a fresh argv (-s): an invocation that never reached the
+  # engine cannot pass on a previous run's capture.
+  : >"${CAP}"
+  run runner_container_run "${RUNNER_DIR}" ENC my/image:tag
+  [ "${status}" -eq 0 ]
+  [ -s "${CAP}" ]
+  no_vram_env_on_argv || return 1
+  : >"${CAP}"
+  RUNNER_VRAM_GB='' RUNNER_VRAM_TOTAL_GB='' \
+    run runner_container_run "${RUNNER_DIR}" ENC my/image:tag
+  [ "${status}" -eq 0 ]
+  [ -s "${CAP}" ]
+  no_vram_env_on_argv || return 1
+  # A total with no budget is not delivered either.
+  : >"${CAP}"
+  RUNNER_VRAM_TOTAL_GB=32 run runner_container_run "${RUNNER_DIR}" ENC my/image:tag
+  [ "${status}" -eq 0 ]
+  [ -s "${CAP}" ]
+  no_vram_env_on_argv || return 1
+}

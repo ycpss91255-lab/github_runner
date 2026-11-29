@@ -299,6 +299,31 @@ The peak may include other jobs, display usage, and driver usage. To estimate
 a job's own usage, sample it on an otherwise idle GPU. If sampling fails the
 peak is empty. Unpinned fallback jobs record `vram_peak_scope=unavailable`.
 
+**Reading the budget inside the job (#185).** A gpu job container gets its
+share as environment variables, set on the container and never written to the
+JIT credential file:
+
+| Variable | Pinned job | Unpinned fallback job | cpu job |
+|---|---|---|---|
+| `RUNNER_VRAM_GB` | GiB charged on its GPU | `unknown` | not set |
+| `RUNNER_VRAM_TOTAL_GB` | GiB of that card, rounded down | not set | not set |
+| `NVIDIA_VISIBLE_DEVICES` | the pinned GPU index | image default | image default |
+
+A step can turn the budget into a fraction of the card it sees, for example
+with PyTorch:
+
+```python
+import os, torch
+total = int(os.environ["RUNNER_VRAM_TOTAL_GB"])
+share = int(os.environ["RUNNER_VRAM_GB"])
+torch.cuda.set_per_process_memory_fraction(share / total, device=0)
+```
+
+This is cooperative, not a limit (see below). Guard for `unknown` or an unset
+variable and skip the call there. Steps that run as separate containers through
+the host Docker socket do not inherit these variables: pass them on with
+`docker run -e RUNNER_VRAM_GB -e RUNNER_VRAM_TOTAL_GB -e NVIDIA_VISIBLE_DEVICES ...`.
+
 ```sh
 sudo install -m 0644 deploy/runner-types.sample.yaml \
   /etc/github-runner-listener/runner-types.yaml
