@@ -233,12 +233,13 @@ type Listener struct {
 	sem      chan struct{} // counting semaphore: one token per in-flight slot
 	wg       sync.WaitGroup
 	inFlight atomic.Int64 // jobs currently being provisioned (locally derived capacity, #102)
-	// committed is the sum of the cores running jobs declared (ADR-0006),
-	// charged at dispatch and released when the job exits. budget is the core
-	// budget from the latest probe, used to clamp a declared cost
-	// (cpu-cores-all, or N above the host) to what fits.
-	committed atomic.Int64
-	budget    atomic.Int64
+	// committedCores and committedGB sum the sizes running jobs declared
+	// (ADR-0006), charged at dispatch and released when the job exits.
+	// last holds the latest probe, used to clamp a declared size (cpu-cores-all,
+	// ram-gb-all, or a value above the host) to the budgets.
+	committedCores atomic.Int64
+	committedGB    atomic.Int64
+	last           atomic.Pointer[HostResources]
 
 	// Reactive live-admission (ADR-0005, #163): when probe is set, each job is
 	// admitted only while every resource keeps reserve headroom free; settle is
@@ -474,12 +475,13 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 		if len(pending) > 0 {
 			labels = pending[0].RequestLabels
 		}
-		cost := jobCores(labels, math.MaxInt32)
+		cores := jobCores(labels, math.MaxInt32)
+		cost := jobSize{cores: cores, gb: jobRAM(labels, cores, math.MaxInt32)}
 		// Wait for local reserve headroom before starting each runner.
 		if l.probe != nil && !l.admitOne(ctx, cost) {
 			return nil
 		}
-		charged := 0
+		var charged jobSize
 		if l.probe != nil {
 			charged = l.charge(cost)
 		}
@@ -520,7 +522,7 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 			workDir, err := socketJobWorkDir(jobID)
 			if err != nil {
 				<-l.sem
-				l.committed.Add(-int64(charged))
+				l.release(charged)
 				if hasAssignment {
 					pending = pending[1:]
 					l.releaseAssignment(req.rawJobID)
@@ -537,7 +539,7 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 		cancel()
 		if err != nil {
 			<-l.sem
-			l.committed.Add(-int64(charged))
+			l.release(charged)
 			return err
 		}
 		req.EncodedJITConfig = jit
@@ -547,10 +549,10 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 		l.wg.Add(1)
 		l.inFlight.Add(1)
 		l.track(req.JobID)
-		go func(req assignedRequest, hasAssignment bool, charged int) {
+		go func(req assignedRequest, hasAssignment bool, charged jobSize) {
 			defer l.wg.Done()
 			defer l.inFlight.Add(-1)
-			defer l.committed.Add(-int64(charged))
+			defer l.release(charged)
 			defer func() { <-l.sem }()
 			if hasAssignment {
 				defer l.releaseAssignment(req.rawJobID)
@@ -792,8 +794,8 @@ func (l *Listener) capacityFor(inFlight int) int {
 		if err != nil {
 			return 1
 		}
-		l.budget.Store(int64(coreBudget(h, l.reserve)))
-		return admitCount(h, int(l.committed.Load()), l.reserve, l.bound)
+		l.last.Store(&h)
+		return admitCount(h, l.committedSize(), l.reserve, l.bound)
 	}
 	spare := l.bound - inFlight
 	if spare < 0 {
@@ -808,15 +810,14 @@ func (l *Listener) capacityFor(inFlight int) int {
 // safe -- a probe error admits (the semaphore ceiling is the backstop, and
 // stranding acquired work is worse than a brief over-admit). It returns false
 // only when the context is cancelled, so a shutdown never blocks on a full host.
-func (l *Listener) admitOne(ctx context.Context, cost int) bool {
+func (l *Listener) admitOne(ctx context.Context, cost jobSize) bool {
 	for {
 		h, err := l.probe.Probe(ctx)
 		if err != nil {
 			return true
 		}
-		budget := coreBudget(h, l.reserve)
-		l.budget.Store(int64(budget))
-		if admits(h, int(l.committed.Load()), min(cost, budget), l.reserve) {
+		l.last.Store(&h)
+		if admits(h, l.committedSize(), clampSize(h, cost, l.reserve), l.reserve) {
 			return true
 		}
 		select {
@@ -827,17 +828,31 @@ func (l *Listener) admitOne(ctx context.Context, cost int) bool {
 	}
 }
 
-// charge commits an admitted job's declared cores, clamped to the latest core
-// budget so cpu-cores-all (or an N above the host) holds exactly the whole
-// budget, and returns the amount to release when the job exits. Before any
-// probe has succeeded the budget is unknown, and an oversized cost falls back
-// to the pool ceiling.
-func (l *Listener) charge(cost int) int {
-	limit := int(l.budget.Load())
-	if limit <= 0 {
-		limit = l.bound
+// charge commits an admitted job's declared size, clamped to the latest
+// probe's budgets so a whole-host declaration holds exactly the whole budget,
+// and returns the amount to release when the job exits. Before any probe has
+// succeeded the budgets are unknown, and an oversized cost falls back to the
+// pool ceiling in cores and defaultGBPerCore per core.
+func (l *Listener) charge(cost jobSize) jobSize {
+	var charged jobSize
+	if h := l.last.Load(); h != nil {
+		charged = clampSize(*h, cost, l.reserve)
+	} else {
+		cores := min(cost.cores, l.bound)
+		charged = jobSize{cores: cores, gb: min(cost.gb, cores*defaultGBPerCore)}
 	}
-	charged := min(cost, limit)
-	l.committed.Add(int64(charged))
+	l.committedCores.Add(int64(charged.cores))
+	l.committedGB.Add(int64(charged.gb))
 	return charged
+}
+
+// release returns a job's charged size when it exits or fails to start.
+func (l *Listener) release(charged jobSize) {
+	l.committedCores.Add(-int64(charged.cores))
+	l.committedGB.Add(-int64(charged.gb))
+}
+
+// committedSize is the total size committed to running jobs.
+func (l *Listener) committedSize() jobSize {
+	return jobSize{cores: int(l.committedCores.Load()), gb: int(l.committedGB.Load())}
 }
