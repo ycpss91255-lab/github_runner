@@ -98,6 +98,9 @@ case "$1" in
   disable) rm -f "${STUB_STATE}/$2.enabled"; exit 0 ;;
   start|restart)
     [ "$2" = "${STUB_FAIL_START_UNIT:-}" ] && exit 1
+    if [ "$2" = "${STUB_CHECK_HOME_UNIT:-}" ]; then
+      [ "$(stat -c %a "${STUB_CHECK_HOME_DIR}")" = 700 ] || exit 1
+    fi
     : > "${STUB_STATE}/$2.started"; exit 0 ;;
   stop) rm -f "${STUB_STATE}/$2.started"; exit 0 ;;
   *) exit 0 ;;
@@ -374,11 +377,17 @@ EOF
   grep -qxF 'RUNNER_MANAGED_BY=github-runner-listener-gpu' "${ETC}/gpu.env"
 }
 
-@test "redeploy restarts other active instances after replacing the shared template" {
+@test "redeploy prepares sibling homes before restarting active instances with the shared template" {
   run _deploy --skip-github
   [ "${status}" -eq 0 ]
+  local unit="${LISTENER_UNIT_DIR}/scaleset-listener@.service"
+  sed -i '/^Environment=HOME=/s|/home$||' "${unit}"
+  mkdir -p "${PREFIX}/runners/cpu/work" "${PREFIX}/runners/idle/home"
+  chmod 0755 "${PREFIX}/runners/idle/home"
+  touch "${ETC}/cpu.env" "${ETC}/idle.env"
   touch "${STUB_STATE}/scaleset-listener@cpu.service.started"
-  printf '\n# Older installed template\n' >> "${LISTENER_UNIT_DIR}/scaleset-listener@.service"
+  export STUB_CHECK_HOME_UNIT=scaleset-listener@cpu.service
+  export STUB_CHECK_HOME_DIR="${PREFIX}/runners/cpu/home"
   : > "${CAP}"
 
   run _deploy_host --type gpu --skip-github </dev/null
@@ -386,6 +395,7 @@ EOF
   _systemctl_called daemon-reload
   _systemctl_called restart scaleset-listener@gpu.service
   _systemctl_called restart scaleset-listener@cpu.service
+  [ "$(stat -c %a "${PREFIX}/runners/idle/home")" = 700 ]
 }
 
 @test "redeploy keeps an explicit RUNNER_MANAGED_BY without appending an override" {
@@ -550,6 +560,17 @@ EOF
   ! grep -qxF 'name=usermod' "${CAP}" || false
   ! grep -qxF 'name=chown' "${CAP}" || false
   [ ! -d "${PREFIX}/runners" ]
+}
+
+@test "a dry run leaves an existing runner tree without creating work or home" {
+  mkdir -p "${PREFIX}/runners/gpu"
+  run bash -c "'${SCRIPT}' --dry-run --config '${CONFIG}' --type gpu \
+    --org-url https://github.com/acme --prefix '${PREFIX}' --etc '${ETC}'" </dev/null
+  [ "${status}" -eq 0 ]
+  ! grep -qxF 'name=usermod' "${CAP}" || false
+  ! grep -qxF 'name=chown' "${CAP}" || false
+  [ ! -e "${PREFIX}/runners/gpu/work" ]
+  [ ! -e "${PREFIX}/runners/gpu/home" ]
 }
 
 @test "a rerun warns on stderr to rotate the token from a non-0600 environment file" {

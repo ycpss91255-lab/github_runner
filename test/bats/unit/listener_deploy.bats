@@ -226,6 +226,19 @@ teardown() { rm -rf "${WORK}"; }
   [ -d "${WORK}/opt/runners/gpu/home/.docker" ]
 }
 
+@test "listener_ensure_home rejects a symbolic link and preserves the target mode" {
+  mkdir -m 0755 "${WORK}/target"
+  ln -s "${WORK}/target" "${WORK}/home"
+  run bash -c '
+    source "$1"
+    _chown() { :; }
+    listener_ensure_home service-user "$2"
+  ' bash "${LIB}" "${WORK}/home"
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"listener HOME is a symbolic link"* ]]
+  [ "$(stat -c %a "${WORK}/target")" = 755 ]
+}
+
 # --- the environment file (the secret) -------------------------------------
 
 @test "listener_write_env_file writes a 0600 file containing the token" {
