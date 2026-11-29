@@ -8,9 +8,9 @@
 ## Context
 
 ADR-0005 admits CPU jobs against live headroom and charges every job one
-`1/nproc` footprint. On an idle 8-core host that admits seven jobs at once. base's
-bats-unit shards each run `jobs=nproc`, so 7 of them oversubscribe a cyc-nuc
-about 7x, and its kcov coverage shards timed out (#170). Raising `reserve` would
+`1/nproc` footprint, so an idle 8-core host admits a whole-host job on almost
+every core. base's bats-unit shards each run `jobs=nproc`, so a cyc-nuc ends up
+oversubscribed many times over, and its kcov coverage shards timed out (#170). Raising `reserve` would
 not fix it: the reserve is shared with memory, and the 1/nproc cost still
 describes a whole-host shard as one core.
 
