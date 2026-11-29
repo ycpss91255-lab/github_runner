@@ -28,6 +28,9 @@
 #                             empty = not pinned
 #   RUNNER_VRAM_GB            VRAM GiB charged, or "unknown" for an unpinned
 #                             vram-mode job
+#   RUNNER_VRAM_TOTAL_GB      whole GiB of the pinned card (#185); empty when
+#                             not pinned. With RUNNER_VRAM_GB both reach the job
+#                             container as env of the same names (not "unknown")
 #
 # Each invocation runs EXACTLY ONE ephemeral job in a throwaway container that
 # is torn down on exit (--rm), then returns the in-container job's exit status
