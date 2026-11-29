@@ -1075,6 +1075,10 @@ teardown() { rm -rf "${WORK}"; }
   grep -qE '^Description=.*%i' "${unit}"
   [ "$(sed -n 's/^EnvironmentFile=//p' "${unit}")" = '/etc/github-runner-listener/%i.env' ]
   [ "$(sed -n 's/^ReadWritePaths=//p' "${unit}")" = '/opt/github-runner-listener/runners/%i' ]
+  # HOME inside the writable tree: with ProtectHome the docker CLI's credential
+  # helper (docker-credential-pass) cannot stat ~/.password-store and every
+  # image pull exits 126.
+  [ "$(sed -n 's/^Environment=HOME=//p' "${unit}")" = '/opt/github-runner-listener/runners/%i' ]
   for setting in \
     'User=ci-runner' 'Group=ci-runner' \
     'WorkingDirectory=/opt/github-runner-listener/listener' \
