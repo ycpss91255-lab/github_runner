@@ -127,3 +127,46 @@ func TestRunnerTypeInstanceCarriesRunnerGroup(t *testing.T) {
 		t.Errorf("RunnerGroup = %q, want %q", got, DefaultRunnerGroup)
 	}
 }
+
+// mode: vram (#180) attaches the GPU probe and carries the reserve; it attaches
+// neither the cpu host probe nor the device detector, so the cpu path and the
+// device-count path are untouched.
+func TestRunnerTypeVRAMAttachesGPUProbe(t *testing.T) {
+	rt := RunnerType{
+		Name:        "gpu",
+		ScaleSet:    "gpu",
+		Labels:      []string{"self-hosted", "gpu", "vram-gb-8"},
+		Image:       "img-gpu@sha256:1",
+		Devices:     []string{"/dev/nvidia0"},
+		Runtime:     "nvidia",
+		Concurrency: Concurrency{Mode: "vram", Reserve: 25},
+	}
+	gp := stubGPUProbe{gpus: []GPU{rtx5090(0, 0)}}
+	inst := rt.Instance(InstanceDeps{Detector: stubDetector{count: 3}, HostProbe: stubProbe{}, GPUProbe: gp})
+	if inst.Config.GPUProbe == nil {
+		t.Fatal("mode: vram should attach the GPU probe")
+	}
+	if inst.Config.HostProbe != nil {
+		t.Error("mode: vram must not attach the cpu host probe")
+	}
+	if inst.Config.DeviceDetector != nil {
+		t.Error("mode: vram must not attach the device detector")
+	}
+	if inst.Config.Reserve != 25 {
+		t.Errorf("Config.Reserve = %d, want 25", inst.Config.Reserve)
+	}
+	if inst.Config.Runtime != "nvidia" || len(inst.Config.Devices) != 1 {
+		t.Errorf("runtime/devices not carried: %+v", inst.Config)
+	}
+}
+
+// The other modes never pick up the GPU probe.
+func TestNonVRAMTypesDoNotAttachGPUProbe(t *testing.T) {
+	deps := InstanceDeps{Detector: stubDetector{count: 1}, HostProbe: stubProbe{}, GPUProbe: stubGPUProbe{}}
+	for _, c := range []Concurrency{{}, {Reserve: 20}, {Mode: "auto"}} {
+		rt := RunnerType{Name: "t", ScaleSet: "t", Labels: []string{"t"}, Image: "i@sha256:1", Concurrency: c}
+		if rt.Instance(deps).Config.GPUProbe != nil {
+			t.Errorf("concurrency %+v attached the GPU probe", c)
+		}
+	}
+}

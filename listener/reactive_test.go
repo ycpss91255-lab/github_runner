@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -331,5 +332,423 @@ func TestDeclaredRAMBindsBeforeCores(t *testing.T) {
 	}
 	if id, ok := prov.next(t, 150*time.Millisecond); ok {
 		t.Fatalf("job %s started although 32 of 57 GB were committed and it declares 32", id)
+	}
+}
+
+// --- shared-GPU admission by declared VRAM (#180) ---------------------------
+
+// gpuHoldProvisioner records each ProvisionRequest as it starts and holds the
+// job until release is closed, so a test can see which GPU jobs ran together
+// and where each was pinned.
+type gpuHoldProvisioner struct {
+	started chan ProvisionRequest
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *gpuHoldProvisioner) Provision(ctx context.Context, req ProvisionRequest) error {
+	p.started <- req
+	select {
+	case <-p.release:
+	case <-ctx.Done():
+	}
+	return nil
+}
+
+func (p *gpuHoldProvisioner) releaseAll() { p.once.Do(func() { close(p.release) }) }
+
+func (p *gpuHoldProvisioner) next(t *testing.T, within time.Duration) (ProvisionRequest, bool) {
+	t.Helper()
+	select {
+	case req := <-p.started:
+		return req, true
+	case <-time.After(within):
+		return ProvisionRequest{}, false
+	}
+}
+
+// gpuDevicesAll is a type's device list on a two-GPU host.
+var gpuDevicesAll = []string{"/dev/nvidia0", "/dev/nvidia1", "/dev/nvidiactl", "/dev/nvidia-uvm"}
+
+// heldGPUListen runs one message of assigned jobs against a vram-mode listener
+// over the given GPUs (reserve 20) and returns the holding provisioner.
+func heldGPUListen(t *testing.T, gpus []GPU, jobs ...*scaleset.JobAssigned) (*gpuHoldProvisioner, func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	sess := &fakeSession{
+		messages: []*scaleset.RunnerScaleSetMessage{msgWithAssigned(1, len(jobs), jobs...)},
+		cancel:   cancel,
+	}
+	prov := &gpuHoldProvisioner{started: make(chan ProvisionRequest, len(jobs)), release: make(chan struct{})}
+	l := New(sess, &recordingMinter{config: "jit"}, prov, Config{
+		Image:        "img-gpu",
+		Devices:      gpuDevicesAll,
+		Runtime:      "nvidia",
+		GPUProbe:     stubGPUProbe{gpus: gpus},
+		Reserve:      20,
+		SettleWindow: time.Millisecond,
+		MaxRunners:   100,
+	})
+	done := make(chan struct{})
+	go func() { _ = l.Listen(ctx); close(done) }()
+	return prov, func() { cancel(); prov.releaseAll(); <-done }
+}
+
+// Jobs whose declarations fit share one GPU: 8 + 8 of a 25 GiB budget run
+// together on GPU 0, and a further 16 waits.
+func TestVRAMJobsShareOneGPU(t *testing.T) {
+	prov, stop := heldGPUListen(t, []GPU{rtx5090(0, 0)},
+		assigned(1, "eight-a", "gpu", "vram-gb-8"),
+		assigned(2, "eight-b", "gpu", "vram-gb-8"),
+		assigned(3, "sixteen", "gpu", "vram-gb-16"),
+	)
+	defer stop()
+	for i := 0; i < 2; i++ {
+		req, ok := prov.next(t, 2*time.Second)
+		if !ok {
+			t.Fatalf("only %d of the 2 vram-gb-8 jobs that fit a 25 GiB budget started", i)
+		}
+		if req.GPU != 0 || req.VRAMGB != 8 {
+			t.Errorf("job %s pinned to GPU %d with %d GiB, want GPU 0 with 8", req.JobID, req.GPU, req.VRAMGB)
+		}
+	}
+	if req, ok := prov.next(t, 150*time.Millisecond); ok {
+		t.Fatalf("job %s started although 16 of 25 GiB were committed and it declares 16", req.JobID)
+	}
+}
+
+// A job with no vram-gb label holds the whole GPU, so a second one waits for
+// the first to finish: today's one-job-per-GPU behaviour is the default.
+func TestUndeclaredGPUJobsRunOnePerGPU(t *testing.T) {
+	prov, stop := heldGPUListen(t, []GPU{rtx5090(0, 0)},
+		assigned(1, "plain-a", "self-hosted", "gpu"),
+		assigned(2, "plain-b", "self-hosted", "gpu"),
+	)
+	defer stop()
+	req, ok := prov.next(t, 2*time.Second)
+	if !ok {
+		t.Fatal("the first undeclared GPU job never started on an idle GPU")
+	}
+	if req.VRAMGB != 25 {
+		t.Errorf("undeclared job charged %d GiB, want the whole 25 GiB budget", req.VRAMGB)
+	}
+	if req, ok := prov.next(t, 150*time.Millisecond); ok {
+		t.Fatalf("job %s started beside a whole-GPU job", req.JobID)
+	}
+	prov.releaseAll()
+	if _, ok := prov.next(t, 2*time.Second); !ok {
+		t.Fatal("the parked whole-GPU job never started after the first finished")
+	}
+}
+
+// On a host with two GPUs, two whole-GPU jobs run at once, each pinned to its
+// own GPU and handed only that GPU's device node.
+func TestGPUJobsPinnedToDistinctGPUs(t *testing.T) {
+	prov, stop := heldGPUListen(t, []GPU{rtx5090(0, 0), rtx5090(1, 0)},
+		assigned(1, "plain-a", "gpu"),
+		assigned(2, "plain-b", "gpu"),
+	)
+	defer stop()
+	seen := map[int]ProvisionRequest{}
+	for i := 0; i < 2; i++ {
+		req, ok := prov.next(t, 2*time.Second)
+		if !ok {
+			t.Fatalf("only %d of 2 whole-GPU jobs started on a two-GPU host", i)
+		}
+		seen[req.GPU] = req
+	}
+	for _, idx := range []int{0, 1} {
+		req, ok := seen[idx]
+		if !ok {
+			t.Fatalf("no job pinned to GPU %d; got %v", idx, seen)
+		}
+		want := []string{fmt.Sprintf("/dev/nvidia%d", idx), "/dev/nvidiactl", "/dev/nvidia-uvm"}
+		if !equalStrings(req.Devices, want) {
+			t.Errorf("GPU %d job devices = %v, want %v", idx, req.Devices, want)
+		}
+		if req.Runtime != "nvidia" {
+			t.Errorf("GPU %d job runtime = %q, want nvidia", idx, req.Runtime)
+		}
+	}
+}
+
+// A GPU listener re-probes after the settle window while no GPU has room, and
+// admits once one does.
+func TestAdmitGPUSettlesThenAdmits(t *testing.T) {
+	p := &countingGPUProbe{overUntil: 2, over: []GPU{rtx5090(0, 30000)}, ok: []GPU{rtx5090(0, 0)}}
+	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
+		Config{GPUProbe: p, Reserve: 20, SettleWindow: time.Millisecond, MaxRunners: 100})
+	gpu, gb, ok := l.admitGPU(context.Background(), []string{"vram-gb-4"})
+	if !ok || gpu != 0 || gb != 4 {
+		t.Fatalf("admitGPU = (%d, %d, %v), want (0, 4, true) once the GPU frees", gpu, gb, ok)
+	}
+	if p.callCount() < 3 {
+		t.Errorf("expected re-probing after settle, calls = %d, want >= 3", p.callCount())
+	}
+}
+
+// A context cancelled while no GPU has room unblocks admission.
+func TestAdmitGPUCtxCancelUnblocks(t *testing.T) {
+	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
+		Config{GPUProbe: stubGPUProbe{gpus: []GPU{rtx5090(0, 30000)}}, Reserve: 20, SettleWindow: time.Hour, MaxRunners: 100})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+	}()
+	if _, _, ok := l.admitGPU(ctx, []string{"vram-gb-1"}); ok {
+		t.Fatal("admitGPU must return false when cancelled while no GPU has room")
+	}
+}
+
+type countingGPUProbe struct {
+	mu        sync.Mutex
+	calls     int
+	overUntil int
+	over, ok  []GPU
+}
+
+func (p *countingGPUProbe) Probe(context.Context) ([]GPU, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	if p.calls <= p.overUntil {
+		return p.over, nil
+	}
+	return p.ok, nil
+}
+
+func (p *countingGPUProbe) callCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
+// VRAM is charged at dispatch and released when the job exits.
+func TestVRAMChargedWhileRunningAndReleasedOnExit(t *testing.T) {
+	release := make(chan struct{})
+	l := New(&fakeSession{}, &recordingMinter{config: "jit"}, &recordingProvisioner{block: release},
+		Config{GPUProbe: stubGPUProbe{gpus: []GPU{rtx5090(0, 0)}}, Reserve: 20, MaxRunners: 10})
+	stats := &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}
+	if err := l.reconcile(context.Background(), stats, []*scaleset.JobAssigned{assigned(1, "eight", "vram-gb-8")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.vramCommitted(0); got != 8 {
+		t.Errorf("committed on GPU 0 while running = %d, want 8", got)
+	}
+	close(release)
+	l.wg.Wait()
+	if got := l.vramCommitted(0); got != 0 {
+		t.Errorf("committed on GPU 0 after exit = %d, want 0", got)
+	}
+}
+
+// A mint failure after admission returns the job's VRAM.
+func TestVRAMReleasedOnMintError(t *testing.T) {
+	boom := errors.New("mint failed")
+	minter := &recordingMinter{onMint: func(context.Context, string) error { return boom }}
+	l := New(&fakeSession{}, minter, &recordingProvisioner{},
+		Config{GPUProbe: stubGPUProbe{gpus: []GPU{rtx5090(0, 0)}}, Reserve: 20, MaxRunners: 10})
+	stats := &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}
+	if err := l.reconcile(context.Background(), stats, []*scaleset.JobAssigned{assigned(1, "eight", "vram-gb-8")}); !errors.Is(err, boom) {
+		t.Fatalf("reconcile error = %v, want the mint error", err)
+	}
+	if got := l.vramCommitted(0); got != 0 {
+		t.Errorf("committed on GPU 0 after a mint failure = %d, want 0", got)
+	}
+}
+
+// A socket workdir failure after admission returns the job's VRAM.
+func TestVRAMReleasedOnWorkdirError(t *testing.T) {
+	prov := &recordingProvisioner{}
+	l := New(&fakeSession{}, &recordingMinter{config: "jit"}, prov, Config{
+		GPUProbe: stubGPUProbe{gpus: []GPU{rtx5090(0, 0)}}, Reserve: 20, MaxRunners: 10,
+		DockerSocket: "/var/run/docker.sock", OnJobErr: func(ProvisionRequest, error) {},
+	})
+	stats := &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}
+	if err := l.reconcile(context.Background(), stats, []*scaleset.JobAssigned{assigned(1, "bad/id", "vram-gb-8")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := prov.jobCount(); got != 0 {
+		t.Fatalf("a job with an unsafe socket job id was provisioned (%d)", got)
+	}
+	if got := l.vramCommitted(0); got != 0 {
+		t.Errorf("committed on GPU 0 after a workdir failure = %d, want 0", got)
+	}
+}
+
+// Cancellation between admission and the worker slot never charges VRAM (the
+// #177 ordering: charge only after the slot and the ctx check).
+func TestReconcileCancellationDoesNotChargeVRAM(t *testing.T) {
+	for _, slotFull := range []bool{false, true} {
+		t.Run(fmt.Sprintf("slot full=%t", slotFull), func(t *testing.T) {
+			// The timeout only stops a wrong implementation from hanging the suite.
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			probe := cancelOnGPUProbe{cancel: cancel, gpus: []GPU{rtx5090(0, 0)}}
+			l := New(&fakeSession{}, &recordingMinter{config: "jit"}, &recordingProvisioner{},
+				Config{GPUProbe: probe, Reserve: 20, MaxRunners: 1})
+			if slotFull {
+				l.sem <- struct{}{}
+			}
+			stats := &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}
+			if err := l.reconcile(ctx, stats, []*scaleset.JobAssigned{assigned(1, "job", "vram-gb-all")}); err != nil {
+				t.Fatal(err)
+			}
+			if got := l.vramCommitted(0); got != 0 {
+				t.Errorf("committed after cancellation = %d, want 0", got)
+			}
+		})
+	}
+}
+
+type cancelOnGPUProbe struct {
+	cancel context.CancelFunc
+	gpus   []GPU
+}
+
+func (p cancelOnGPUProbe) Probe(context.Context) ([]GPU, error) {
+	p.cancel()
+	return p.gpus, nil
+}
+
+// When the probe fails after a good reading, admission falls back to whole-GPU,
+// one job per GPU, over the last known GPUs: only a GPU with nothing committed
+// takes a job, and it is charged that GPU's whole budget.
+func TestGPUAdmissionFailSafeUsesLastKnownGPUs(t *testing.T) {
+	p := &switchGPUProbe{gpus: []GPU{rtx5090(0, 0), rtx5090(1, 0)}}
+	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
+		Config{GPUProbe: p, Reserve: 20, SettleWindow: time.Millisecond, MaxRunners: 100})
+	ctx := context.Background()
+
+	gpu, gb, ok := l.admitGPU(ctx, []string{"vram-gb-4"})
+	if !ok || gpu != 0 || gb != 4 {
+		t.Fatalf("healthy admitGPU = (%d, %d, %v), want (0, 4, true)", gpu, gb, ok)
+	}
+	l.chargeGPU(gpu, gb)
+
+	p.set(nil, errors.New("nvidia-smi failed"))
+	gpu, gb, ok = l.admitGPU(ctx, []string{"vram-gb-1"})
+	if !ok || gpu != 1 || gb != 25 {
+		t.Fatalf("fail-safe admitGPU = (%d, %d, %v), want (1, 25, true): the empty GPU, whole", gpu, gb, ok)
+	}
+	l.chargeGPU(gpu, gb)
+
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if gpu, gb, ok := l.admitGPU(short, []string{"vram-gb-1"}); ok {
+		t.Fatalf("fail-safe admitted (%d, %d) although every known GPU holds a job", gpu, gb)
+	}
+
+	l.releaseGPU(0, 4)
+	gpu, gb, ok = l.admitGPU(ctx, []string{"vram-gb-1"})
+	if !ok || gpu != 0 || gb != 25 {
+		t.Fatalf("fail-safe admitGPU after release = (%d, %d, %v), want (0, 25, true)", gpu, gb, ok)
+	}
+}
+
+// With no GPU reading ever, admission runs one job at a time on the host, not
+// pinned to any GPU (-1).
+func TestGPUAdmissionFailSafeWithoutAnyReading(t *testing.T) {
+	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
+		Config{GPUProbe: stubGPUProbe{err: errors.New("no nvidia-smi")}, Reserve: 20, SettleWindow: time.Millisecond, MaxRunners: 100})
+	gpu, _, ok := l.admitGPU(context.Background(), []string{"vram-gb-1"})
+	if !ok || gpu != -1 {
+		t.Fatalf("admitGPU on an idle listener = (gpu %d, %v), want (-1, true)", gpu, ok)
+	}
+	l.inFlight.Store(1)
+	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, _, ok := l.admitGPU(short, []string{"vram-gb-1"}); ok {
+		t.Fatal("admitGPU without any reading admitted a second job beside a running one")
+	}
+}
+
+// An unpinned fail-safe job keeps the type's devices as configured and sets no
+// GPU index or VRAM on the request.
+func TestGPUFailSafeJobIsNotPinned(t *testing.T) {
+	prov := &recordingProvisioner{}
+	l := New(&fakeSession{}, &recordingMinter{config: "jit"}, prov, Config{
+		Devices: gpuDevicesAll, GPUProbe: stubGPUProbe{err: errors.New("no nvidia-smi")}, Reserve: 20, MaxRunners: 10,
+	})
+	stats := &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}
+	if err := l.reconcile(context.Background(), stats, []*scaleset.JobAssigned{assigned(1, "job", "gpu")}); err != nil {
+		t.Fatal(err)
+	}
+	l.wg.Wait()
+	if prov.jobCount() != 1 {
+		t.Fatalf("provisioned %d jobs, want 1", prov.jobCount())
+	}
+	req := prov.jobs[0]
+	if req.GPU != -1 || req.VRAMGB != 0 {
+		t.Errorf("fail-safe request GPU=%d VRAMGB=%d, want -1 and 0", req.GPU, req.VRAMGB)
+	}
+	if !equalStrings(req.Devices, gpuDevicesAll) {
+		t.Errorf("fail-safe request devices = %v, want %v unchanged", req.Devices, gpuDevicesAll)
+	}
+}
+
+// A cpu job is never pinned to a GPU: the request carries GPU -1 and no VRAM.
+func TestCPUJobsAreNotPinnedToAGPU(t *testing.T) {
+	prov := &recordingProvisioner{}
+	l := New(&fakeSession{}, &recordingMinter{config: "jit"}, prov, Config{
+		HostProbe:  stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1, ResourceMem: 1}, Cores: 8, MemGB: 64}},
+		MaxRunners: 10,
+	})
+	stats := &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}
+	if err := l.reconcile(context.Background(), stats, []*scaleset.JobAssigned{assigned(1, "cpu-job", "cpu")}); err != nil {
+		t.Fatal(err)
+	}
+	l.wg.Wait()
+	if prov.jobCount() != 1 {
+		t.Fatalf("provisioned %d jobs, want 1", prov.jobCount())
+	}
+	if req := prov.jobs[0]; req.GPU != -1 || req.VRAMGB != 0 {
+		t.Errorf("cpu request GPU=%d VRAMGB=%d, want -1 and 0", req.GPU, req.VRAMGB)
+	}
+}
+
+// The snapshot capacity of a vram type is how many GPUs can still take a 1 GiB
+// job, capped by the bound; a probe failure reports a conservative 1.
+func TestVRAMCapacity(t *testing.T) {
+	newL := func(p GPUProbe, bound int) *Listener {
+		return New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
+			Config{GPUProbe: p, Reserve: 20, MaxRunners: bound})
+	}
+	two := []GPU{rtx5090(0, 0), rtx5090(1, 0)}
+	if got := newL(stubGPUProbe{gpus: two}, 100).capacityFor(0); got != 2 {
+		t.Errorf("two idle GPUs: capacity = %d, want 2", got)
+	}
+	full := newL(stubGPUProbe{gpus: two}, 100)
+	full.chargeGPU(0, 25)
+	if got := full.capacityFor(1); got != 1 {
+		t.Errorf("one GPU full: capacity = %d, want 1", got)
+	}
+	if got := newL(stubGPUProbe{gpus: two}, 1).capacityFor(0); got != 1 {
+		t.Errorf("bound 1: capacity = %d, want 1", got)
+	}
+	busy := []GPU{rtx5090(0, 30000), rtx5090(1, 30000)}
+	if got := newL(stubGPUProbe{gpus: busy}, 100).capacityFor(0); got != 0 {
+		t.Errorf("both GPUs below the live reserve: capacity = %d, want 0", got)
+	}
+	if got := newL(stubGPUProbe{err: errors.New("boom")}, 100).capacityFor(0); got != 1 {
+		t.Errorf("probe failure: capacity = %d, want 1 (conservative)", got)
+	}
+}
+
+// A vram type keeps 20% of each GPU free unless it asks for more, and its
+// goroutine safety ceiling is the host CPU count (the VRAM gate is the real
+// limiter, as the cpu gate is for a reactive type).
+func TestVRAMModeReserveAndBoundDefaults(t *testing.T) {
+	l := New(nil, nil, nil, Config{GPUProbe: stubGPUProbe{gpus: []GPU{rtx5090(0, 0)}}})
+	if !approxEqual(l.reserve, 0.20) {
+		t.Errorf("default vram reserve = %v, want 0.20", l.reserve)
+	}
+	if l.bound != runtime.NumCPU() {
+		t.Errorf("vram bound = %d, want runtime.NumCPU() = %d", l.bound, runtime.NumCPU())
+	}
+	l = New(nil, nil, nil, Config{GPUProbe: stubGPUProbe{}, Reserve: 30})
+	if !approxEqual(l.reserve, 0.30) {
+		t.Errorf("explicit vram reserve = %v, want 0.30", l.reserve)
 	}
 }

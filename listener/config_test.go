@@ -1,6 +1,7 @@
 package listener
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -390,5 +391,73 @@ func TestLoadConfigRejectsInvalidRunnerGroup(t *testing.T) {
 				t.Fatalf("runner_group: %s returned %v, want a runner_group error", tc.value, err)
 			}
 		})
+	}
+}
+
+// mode: vram (#180) admits gpu jobs by the VRAM they declare. It loads, is
+// neither device-sized nor reactive-cpu, and an omitted reserve stays 0 (New
+// applies the 20% GPU default).
+func TestLoadConfigConcurrencyVRAM(t *testing.T) {
+	path := writeConfig(t, `
+runner_types:
+  - name: gpu
+    scale_set: gpu
+    labels: [self-hosted, gpu, vram-gb-8, vram-gb-all]
+    image: ghcr.io/acme/gpu-runner@sha256:abc
+    runtime: nvidia
+    concurrency:
+      mode: vram
+`)
+	types, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	c := types[0].Concurrency
+	if !c.VRAMShared() {
+		t.Error("mode: vram should be VRAM-shared")
+	}
+	if c.DeviceSized() {
+		t.Error("mode: vram must not be device-sized")
+	}
+	if c.Reserve != 0 {
+		t.Errorf("omitted reserve = %d, want 0 (New applies the GPU default)", c.Reserve)
+	}
+}
+
+// The other modes are not VRAM-shared.
+func TestOtherModesAreNotVRAMShared(t *testing.T) {
+	for _, c := range []Concurrency{{}, {Reserve: 30}, {Mode: "auto"}} {
+		if c.VRAMShared() {
+			t.Errorf("concurrency %+v reported VRAM-shared", c)
+		}
+	}
+}
+
+// The GPU reserve is upward-only with a floor of 20 (a VRAM overshoot is an
+// OOM, so it is stricter than the cpu floor of 10, which does not change).
+func TestVRAMReserveFloor(t *testing.T) {
+	body := func(mode string, reserve int) string {
+		return fmt.Sprintf("runner_types:\n  - name: t\n    scale_set: s\n    labels: [a]\n    image: i@sha256:1\n    concurrency:\n      mode: %q\n      reserve: %d\n", mode, reserve)
+	}
+	cases := []struct {
+		mode    string
+		reserve int
+		wantErr bool
+	}{
+		{"vram", 10, true},
+		{"vram", 19, true},
+		{"vram", 20, false},
+		{"vram", 35, false},
+		{"", 10, false},
+		{"", 9, true},
+	}
+	for _, c := range cases {
+		_, err := LoadConfig(writeConfig(t, body(c.mode, c.reserve)))
+		if (err != nil) != c.wantErr {
+			t.Errorf("mode %q reserve %d: err = %v, wantErr %v", c.mode, c.reserve, err, c.wantErr)
+		}
+		if err != nil && !strings.Contains(err.Error(), "reserve") {
+			t.Errorf("mode %q reserve %d: error %q should name the reserve", c.mode, c.reserve, err)
+		}
 	}
 }
