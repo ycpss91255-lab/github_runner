@@ -135,6 +135,16 @@ type jobSize struct {
 // capacity advertised ahead of an assignment assumes.
 var defaultJob = jobSize{cores: 1, gb: defaultGBPerCore}
 
+// plus is the size of both jobs together.
+func (s jobSize) plus(o jobSize) jobSize {
+	return jobSize{cores: s.cores + o.cores, gb: s.gb + o.gb}
+}
+
+// times is the size of n jobs of this size.
+func (s jobSize) times(n int) jobSize {
+	return jobSize{cores: n * s.cores, gb: n * s.gb}
+}
+
 // declared returns the largest value among labels with the given prefix:
 // "all" (and any N above the budget) is the budget, unreadable values are
 // skipped, and ok is false when nothing usable was declared. Labels match
@@ -175,6 +185,13 @@ func jobRAM(labels []string, cores, budget int) int {
 	return min(cores*defaultGBPerCore, budget)
 }
 
+// jobSizeOf is the size a job's labels declare, before any host budget
+// applies: admitOne and charge clamp it to the host once a probe is known.
+func jobSizeOf(labels []string) jobSize {
+	cores := jobCores(labels, math.MaxInt32)
+	return jobSize{cores: cores, gb: jobRAM(labels, cores, math.MaxInt32)}
+}
+
 // coreBudget is how many cores jobs may declare at once: the host's cores less
 // the reserve, floored, and never below one so a small host still runs a job.
 func coreBudget(h HostResources, reserve float64) int {
@@ -202,8 +219,8 @@ func clampSize(h HostResources, size jobSize, reserve float64) jobSize {
 // Sizes are committed at dispatch, so a burst is charged at once instead of
 // waiting for loadavg to catch up (#163).
 func admits(h HostResources, committed, cost jobSize, reserve float64) bool {
-	fits := committed.cores+cost.cores <= coreBudget(h, reserve) &&
-		committed.gb+cost.gb <= memBudget(h, reserve)
+	total := committed.plus(cost)
+	fits := total.cores <= coreBudget(h, reserve) && total.gb <= memBudget(h, reserve)
 	cpuOK := h.Free[ResourceCPU] >= reserve
 	memOK := h.Free[ResourceMem] >= reserve
 	return fits && cpuOK && memOK
@@ -215,7 +232,7 @@ func admits(h HostResources, committed, cost jobSize, reserve float64) bool {
 // admitOne until it fits.
 func admitCount(h HostResources, committed jobSize, reserve float64, ceiling int) int {
 	n := 0
-	for n < ceiling && admits(h, jobSize{committed.cores + n*defaultJob.cores, committed.gb + n*defaultJob.gb}, defaultJob, reserve) {
+	for n < ceiling && admits(h, committed.plus(defaultJob.times(n)), defaultJob, reserve) {
 		n++
 	}
 	return n
