@@ -226,6 +226,29 @@ live host headroom, not configured, and the only knob is `reserve` percent
 device-count sizing with `mode: auto`. The Go listener is the authoritative
 parser ([ADR-0003](../doc/adr/0003-go-bash-boundary.md)).
 
+**Declaring job cores (cpu types, [ADR-0006](../doc/adr/0006-declared-job-cores.md)).**
+A cpu job tells the listener how many cores it uses by adding one label to
+`runs-on`:
+
+```yaml
+runs-on: [self-hosted, linux, x64, cpu, cpu-cores-all]  # whole host, runs alone
+runs-on: [self-hosted, linux, x64, cpu, cpu-cores-4]    # four cores
+runs-on: [self-hosted, linux, x64, cpu]                 # no label: one core
+```
+
+The listener charges each job's cores against a budget of
+`floor(nproc * (1 - reserve))` cores (7 on an 8-core host at reserve 10) and
+starts a job only while the cores already running plus its own fit. A job's
+labels must be a subset of the scale set's, so the cpu type lists every
+allowed value (`cpu-cores-1`, `-2`, `-4`, `-8`, `-all`). After changing a
+type's labels, update the live scale set without deleting it:
+
+```sh
+sudo -E env $(sudo cat /etc/github-runner-listener/cpu.env | grep -E '^(GITHUB_CONFIG_URL|GITHUB_TOKEN)=' | xargs) \
+  /opt/github-runner-listener/bin/scaleset-admin sync-labels \
+  --config /etc/github-runner-listener/runner-types.yaml --type cpu
+```
+
 ```sh
 sudo install -m 0644 deploy/runner-types.sample.yaml \
   /etc/github-runner-listener/runner-types.yaml
@@ -551,7 +574,7 @@ runner_types:
   - name: cpu
     scale_set: cpu
     runner_group: ci-kai        # this host's group; omit for Default
-    labels: [self-hosted, linux, x64, cpu]
+    labels: [self-hosted, linux, x64, cpu, cpu-cores-1, cpu-cores-2, cpu-cores-4, cpu-cores-8, cpu-cores-all]
     image: ghcr.io/ycpss91255-lab/runner-cpu@sha256:<digest>
 ```
 
