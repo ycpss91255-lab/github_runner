@@ -48,18 +48,18 @@ func TestReactiveCapacityFromHeadroom(t *testing.T) {
 			Config{HostProbe: p, Reserve: 10, MaxRunners: 100})
 	}
 	// Abundant: 8 cores, reserve 0.10 -> a budget of 7 one-core jobs.
-	abundant := newL(stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8}})
+	abundant := newL(stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64}})
 	if got := abundant.capacityFor(0); got != 7 {
 		t.Errorf("abundant capacity = %d, want 7", got)
 	}
 	// Six cores committed: exactly one more one-core job fits.
-	nearLine := newL(stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 0.30, ResourceMem: 1.0}, Cores: 8}})
-	nearLine.committed.Store(6)
+	nearLine := newL(stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 0.30, ResourceMem: 1.0}, Cores: 8, MemGB: 64}})
+	nearLine.committedCores.Store(6)
 	if got := nearLine.capacityFor(0); got != 1 {
 		t.Errorf("near-line capacity = %d, want 1", got)
 	}
 	// loadavg over the line: nothing more fits.
-	busy := newL(stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 0.05, ResourceMem: 1.0}, Cores: 8}})
+	busy := newL(stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 0.05, ResourceMem: 1.0}, Cores: 8, MemGB: 64}})
 	if got := busy.capacityFor(0); got != 0 {
 		t.Errorf("over-the-line capacity = %d, want 0", got)
 	}
@@ -92,7 +92,7 @@ func TestReactiveBurstNeverBreachesReserve(t *testing.T) {
 	}
 	l := New(sess, &recordingMinter{config: "jit"}, probe, Config{
 		Image:        "img",
-		HostProbe:    stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8}},
+		HostProbe:    stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64}},
 		Reserve:      10,
 		SettleWindow: time.Millisecond,
 		MaxRunners:   100,
@@ -138,12 +138,12 @@ func TestReactiveBurstNeverBreachesReserve(t *testing.T) {
 func TestAdmitOneSettlesThenAdmits(t *testing.T) {
 	p := &countingProbe{
 		overUntil: 2,
-		over:      HostResources{Free: map[Resource]float64{ResourceCPU: 0.0, ResourceMem: 1.0}, Cores: 8},
-		ok:        HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8},
+		over:      HostResources{Free: map[Resource]float64{ResourceCPU: 0.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64},
+		ok:        HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64},
 	}
 	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
 		Config{HostProbe: p, Reserve: 10, SettleWindow: time.Millisecond, MaxRunners: 100})
-	if !l.admitOne(context.Background(), 1) {
+	if !l.admitOne(context.Background(), jobSize{1, 4}) {
 		t.Fatal("admitOne should admit once headroom returns")
 	}
 	if p.callCount() < 3 {
@@ -156,7 +156,7 @@ func TestAdmitOneSettlesThenAdmits(t *testing.T) {
 func TestAdmitOneCtxCancelUnblocks(t *testing.T) {
 	p := &countingProbe{
 		overUntil: 1 << 30, // always over the line
-		over:      HostResources{Free: map[Resource]float64{ResourceCPU: 0.0, ResourceMem: 1.0}, Cores: 8},
+		over:      HostResources{Free: map[Resource]float64{ResourceCPU: 0.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64},
 	}
 	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
 		Config{HostProbe: p, Reserve: 10, SettleWindow: time.Hour, MaxRunners: 100})
@@ -165,7 +165,7 @@ func TestAdmitOneCtxCancelUnblocks(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		cancel()
 	}()
-	if l.admitOne(ctx, 1) {
+	if l.admitOne(ctx, jobSize{1, 4}) {
 		t.Fatal("admitOne must return false when the context is cancelled while over the line")
 	}
 }
@@ -183,7 +183,7 @@ func heldListen(t *testing.T, jobs ...*scaleset.JobAssigned) (*labelProbe, func(
 	prov := &labelProbe{started: make(chan string, len(jobs)), release: make(chan struct{})}
 	l := New(sess, &recordingMinter{config: "jit"}, prov, Config{
 		Image:        "img",
-		HostProbe:    stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8}},
+		HostProbe:    stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64}},
 		Reserve:      10,
 		SettleWindow: time.Millisecond,
 		MaxRunners:   100,
@@ -257,5 +257,21 @@ func TestDeclaredCoresPackUpToTheBudget(t *testing.T) {
 	}
 	if id, ok := prov.next(t, 150*time.Millisecond); ok {
 		t.Fatalf("job %s started although 6 of 7 cores were committed and it declares 4", id)
+	}
+}
+
+// Declared RAM binds on its own: two ram-gb-32 jobs do not fit a 57 GB budget,
+// though their single cores would.
+func TestDeclaredRAMBindsBeforeCores(t *testing.T) {
+	prov, stop := heldListen(t,
+		assigned(1, "big-a", "cpu", "ram-gb-32"),
+		assigned(2, "big-b", "cpu", "ram-gb-32"),
+	)
+	defer stop()
+	if _, ok := prov.next(t, 2*time.Second); !ok {
+		t.Fatal("the first ram-gb-32 job never started")
+	}
+	if id, ok := prov.next(t, 150*time.Millisecond); ok {
+		t.Fatalf("job %s started although 32 of 57 GB were committed and it declares 32", id)
 	}
 }
