@@ -93,8 +93,12 @@ func (c *ContainerProvisioner) Provision(ctx context.Context, req ProvisionReque
 	if req.DockerSocket != "" {
 		workDir = req.JobWorkDir
 	}
-	// A job pinned to a GPU (#180) passes its index and charged VRAM; an
-	// unpinned one exports both EMPTY so nothing inherited pins it.
+	// Three cases, each exporting every value explicitly so nothing inherited
+	// leaks through:
+	//   - pinned job (#180): GPU index, charged GiB and the card total GiB.
+	//   - unpinned fallback (GPUFallback): GPU index and total empty, budget
+	//     "unknown" (#185).
+	//   - ordinary job: all three empty.
 	gpu, vram, vramTotal := "", "", ""
 	if req.VRAMGB > 0 && req.GPU >= 0 {
 		gpu, vram = strconv.Itoa(req.GPU), strconv.FormatInt(req.VRAMGB, 10)
