@@ -54,7 +54,9 @@ const usage = `usage:
 
 Create or delete the GitHub runner scale set a runner type binds to.
 sync-labels rewrites an existing scale set's labels to the configured ones
-(for example to add the cpu-cores-* labels) without deleting it. The scale
+without deleting it, and fails if GitHub keeps the old labels. GitHub fixes a
+scale set's labels at creation, so adding labels (for example cpu-cores-*)
+means: stop the listener, delete --yes, create, start the listener. The scale
 set NAME and its routing LABELS both come from the runner-type config; there is
 deliberately no way to pass either as a flag.
 

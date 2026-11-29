@@ -240,14 +240,21 @@ The listener charges each job's cores against a budget of
 `floor(nproc * (1 - reserve))` cores (7 on an 8-core host at reserve 10) and
 starts a job only while the cores already running plus its own fit. A job's
 labels must be a subset of the scale set's, so the cpu type lists every
-allowed value (`cpu-cores-1`, `-2`, `-4`, `-8`, `-all`). After changing a
-type's labels, update the live scale set without deleting it:
+allowed value (`cpu-cores-1`, `-2`, `-4`, `-8`, `-all`). GitHub fixes a scale
+set's labels when it is created, so adding labels means recreating the set on
+each host, when the host is idle:
 
 ```sh
-sudo -E env $(sudo cat /etc/github-runner-listener/cpu.env | grep -E '^(GITHUB_CONFIG_URL|GITHUB_TOKEN)=' | xargs) \
-  /opt/github-runner-listener/bin/scaleset-admin sync-labels \
-  --config /etc/github-runner-listener/runner-types.yaml --type cpu
+sudo systemctl stop scaleset-listener@cpu
+sudo bash -c 'set -a; . /etc/github-runner-listener/cpu.env; set +a
+  A=/opt/github-runner-listener/bin/scaleset-admin
+  C="--config /etc/github-runner-listener/runner-types.yaml --type cpu"
+  $A delete --yes $C && $A create $C'
+sudo systemctl start scaleset-listener@cpu
 ```
+
+`scaleset-admin sync-labels` tries an in-place update first and fails, naming
+these steps, when GitHub keeps the old labels.
 
 ```sh
 sudo install -m 0644 deploy/runner-types.sample.yaml \
