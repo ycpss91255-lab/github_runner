@@ -21,12 +21,9 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to the config. GitHub keeps the labels a set was created with, so it reads
   them back and fails, naming delete and create, when they did not change;
   labels are compared case-insensitively.
-- **Fleet runbook.** `doc/runbook/FLEET.md` records the interim scale-set
-  listener fleet as deployed on 2026-11-28 (hosts, runner groups, pinned
-  images, the verified failover behaviour, smoke commands, the Docker GC
-  timer, known open items) and a restore log of every host change with its
-  backup and undo command. Linked from the troubleshooting runbook and the
-  deployment guide.
+- **Fleet record kept out of the repository.** The record of the deployed
+  listener fleet and its restore log names hosts and accounts, so the operator
+  keeps it outside the repository; the repo documents only the deploy pattern.
 - **Per-type `runner_group` for high-availability scale sets.** A runner type
   may name the GitHub runner group its scale set lives in (`runner_group`,
   optional; empty means `Default`). The listener, `scaleset-admin create`,
