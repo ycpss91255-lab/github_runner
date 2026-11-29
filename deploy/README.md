@@ -231,16 +231,21 @@ A cpu job tells the listener how many cores it uses by adding one label to
 `runs-on`:
 
 ```yaml
-runs-on: [self-hosted, linux, x64, cpu, cpu-cores-all]  # whole host, runs alone
-runs-on: [self-hosted, linux, x64, cpu, cpu-cores-4]    # four cores
-runs-on: [self-hosted, linux, x64, cpu]                 # no label: one core
+runs-on: [self-hosted, linux, x64, cpu, cpu-cores-all]               # whole host, runs alone
+runs-on: [self-hosted, linux, x64, cpu, cpu-cores-4]                 # 4 cores, 16 GB (default)
+runs-on: [self-hosted, linux, x64, cpu, cpu-cores-2, ram-gb-32]      # 2 cores, 32 GB
+runs-on: [self-hosted, linux, x64, cpu]                              # no label: 1 core, 4 GB
 ```
 
-The listener charges each job's cores against a budget of
-`floor(nproc * (1 - reserve))` cores (7 on an 8-core host at reserve 10) and
-starts a job only while the cores already running plus its own fit. A job's
-labels must be a subset of the scale set's, so the cpu type lists every
-allowed value (`cpu-cores-1`, `-2`, `-4`, `-8`, `-all`). GitHub fixes a scale
+A job declares cores with `cpu-cores-<N>` (1, 2, 4 ... 64, 96 or `all`). Its RAM
+defaults to 4 GB per core, the ratio of GitHub's larger runners; a job that
+needs a different amount adds `ram-gb-<N>` (1, 2, 4 ... 1024, 2048 or `all`).
+The listener charges each job against two budgets,
+`floor(nproc * (1 - reserve))` cores and `floor(mem_gib * (1 - reserve))` GB
+(7 cores and 27 GB on an 8-core, 30 GB host at reserve 10), and starts a job
+only while what is running plus its own fits both. A value above the host runs
+the job alone. A job's labels must be a subset of the scale set's, so the cpu
+type lists every allowed value. GitHub fixes a scale
 set's labels when it is created, so adding labels means recreating the set on
 each host, when the host is idle:
 

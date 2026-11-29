@@ -688,7 +688,7 @@ func TestGetMessageAdvertisesResolvedBound(t *testing.T) {
 		{
 			name: "reactive",
 			cfg: Config{HostProbe: stubProbe{res: HostResources{
-				Free: map[Resource]float64{ResourceCPU: 0.30, ResourceMem: 1.0}, Cores: 8,
+				Free: map[Resource]float64{ResourceCPU: 0.30, ResourceMem: 1.0}, Cores: 8, MemGB: 64,
 			}}, Reserve: 10},
 			want: runtime.NumCPU(),
 			jobs: 1,

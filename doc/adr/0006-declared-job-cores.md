@@ -2,7 +2,7 @@
 
 > Serves: Invariant 2 — Defaults fall towards safety
 
-- **Status**: Accepted
+- **Status**: Amended (2026-11-29, #175)
 - **Date**: 2026-11-29
 
 ## Context
@@ -75,6 +75,17 @@ while bash reads `/proc`.
 - The label set on every cpu scale set is part of the routing contract. A new
   `cpu-cores-<N>` value needs adding to `runner-types.yaml` and each host's
   scale set recreated before workflows use it.
+
+## Amendment
+
+2026-11-29, #175: RAM is declared too. A job's RAM defaults to 4 GB per
+declared core (the ratio of GitHub's larger runners and the ARC classes) and
+can be set with `ram-gb-<N>` or `ram-gb-all`. Each host has a second budget,
+`floor(mem_gib * (1 - reserve))`, and a job is admitted only while both its
+cores and its GB fit. The label values are powers of two: `cpu-cores-1` to
+`-64` plus `-96`, and `ram-gb-1` to `-2048`, each with `all`; a scale set
+accepts all of them (tested with a throwaway set). The default size, and the
+size assumed by advertised capacity, is 1 core and 4 GB.
 
 ## References
 
