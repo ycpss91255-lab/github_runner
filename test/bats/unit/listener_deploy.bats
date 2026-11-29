@@ -193,6 +193,7 @@ teardown() { rm -rf "${WORK}"; }
     LISTENER_PREFIX='${WORK}/opt'; LISTENER_ETC='${WORK}/etc'; listener_deploy_paths
     LISTENER_RUNNER_HOME=\$LISTENER_PREFIX/runners/gpu
     LISTENER_WORK_ROOT=\$LISTENER_RUNNER_HOME/work
+    LISTENER_HOME=\$LISTENER_RUNNER_HOME/home
     _chown() { echo \"CHOWN \$*\"; }
     listener_ensure_work_root ci-runner
   "
@@ -215,6 +216,7 @@ teardown() { rm -rf "${WORK}"; }
     LISTENER_PREFIX='${WORK}/opt'; LISTENER_ETC='${WORK}/etc'; listener_deploy_paths
     LISTENER_RUNNER_HOME=\$LISTENER_PREFIX/runners/gpu
     LISTENER_WORK_ROOT=\$LISTENER_RUNNER_HOME/work
+    LISTENER_HOME=\$LISTENER_RUNNER_HOME/home
     _chown() { :; }
     listener_ensure_work_root ci-runner
   "

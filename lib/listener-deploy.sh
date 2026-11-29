@@ -108,6 +108,8 @@ listener_type_paths() {
   LISTENER_UNIT_NAME="scaleset-listener@${LISTENER_TYPE}.service"
   LISTENER_RUNNER_HOME="${LISTENER_PREFIX}/runners/${LISTENER_TYPE}"
   LISTENER_WORK_ROOT="${LISTENER_RUNNER_HOME}/work"
+  # The unit's Environment=HOME (#186): a subdir, never RUNNER_HOME itself.
+  LISTENER_HOME="${LISTENER_RUNNER_HOME}/home"
 }
 
 # --- the admin tool ---------------------------------------------------------
@@ -312,12 +314,12 @@ listener_ensure_engine_access() {
 # The unit's HOME is a private subdir of the runner home (#186): the docker CLI
 # needs a HOME it can read, and SEC-3 refuses HOME==RUNNER_HOME.
 listener_ensure_work_root() {
-  local user=$1 parent="${LISTENER_PREFIX}/runners" home="${LISTENER_RUNNER_HOME}/home"
+  local user=$1 parent="${LISTENER_PREFIX}/runners"
   install -d -m 0750 "${parent}" "${LISTENER_RUNNER_HOME}" "${LISTENER_WORK_ROOT}"
   _chown "${user}:${user}" "${parent}" "${LISTENER_RUNNER_HOME}" "${LISTENER_WORK_ROOT}"
-  install -d -m 0700 "${home}"
-  _chown "${user}:${user}" "${home}"
-  echo "  work root:        ${LISTENER_WORK_ROOT}, home ${home} (owned by ${user})"
+  install -d -m 0700 "${LISTENER_HOME}"
+  _chown "${user}:${user}" "${LISTENER_HOME}"
+  echo "  work root:        ${LISTENER_WORK_ROOT}, home ${LISTENER_HOME} (owned by ${user})"
 }
 
 # --- the environment file (the secret) --------------------------------------
