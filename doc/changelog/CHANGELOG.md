@@ -217,6 +217,12 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Orphan reaping works again** (#186): since #168 the listener unit set
+  `HOME` to the runner home itself, so the SEC-3 guard (RUNNER_HOME must not
+  equal HOME) refused every orphan sweep and stranded containers and `jit-*`
+  work dirs were no longer cleaned up. The unit's `HOME` is now
+  `<prefix>/runners/<type>/home`. Redeploy to create these directories with
+  mode 0700 for the service user before restarting listeners.
 - **Declared job sizes are charged and released exactly once** (#177): a
   job cancelled while waiting for a worker slot no longer leaves its cores
   and GB committed; a job admitted before the first successful host probe

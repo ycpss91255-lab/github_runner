@@ -193,30 +193,50 @@ teardown() { rm -rf "${WORK}"; }
     LISTENER_PREFIX='${WORK}/opt'; LISTENER_ETC='${WORK}/etc'; listener_deploy_paths
     LISTENER_RUNNER_HOME=\$LISTENER_PREFIX/runners/gpu
     LISTENER_WORK_ROOT=\$LISTENER_RUNNER_HOME/work
+    LISTENER_HOME=\$LISTENER_RUNNER_HOME/home
     _chown() { echo \"CHOWN \$*\"; }
     listener_ensure_work_root ci-runner
   "
   [ "${status}" -eq 0 ]
   [ -d "${WORK}/opt/runners/gpu/work" ]
+  # The unit's HOME (#186): a private 0700 dir inside the runner home.
+  [ -d "${WORK}/opt/runners/gpu/home" ]
+  [ "$(stat -c %a "${WORK}/opt/runners/gpu/home")" = 700 ]
   local dir
-  for dir in runners runners/gpu runners/gpu/work; do
+  for dir in runners runners/gpu runners/gpu/work runners/gpu/home; do
     [[ "${output}" == *"CHOWN ci-runner:ci-runner"*"${WORK}/opt/${dir}"* ]]
   done
+  [[ "${output}" != *"CHOWN -R"* ]]
 }
 
 @test "listener_ensure_work_root is safe to re-run on an existing tree (idempotent)" {
-  mkdir -p "${WORK}/opt/runners/gpu/work/jit-leftover"
+  mkdir -p "${WORK}/opt/runners/gpu/work/jit-leftover" "${WORK}/opt/runners/gpu/home/.docker"
   run bash -c "
     source '${LIB}'
     LISTENER_PREFIX='${WORK}/opt'; LISTENER_ETC='${WORK}/etc'; listener_deploy_paths
     LISTENER_RUNNER_HOME=\$LISTENER_PREFIX/runners/gpu
     LISTENER_WORK_ROOT=\$LISTENER_RUNNER_HOME/work
+    LISTENER_HOME=\$LISTENER_RUNNER_HOME/home
     _chown() { :; }
     listener_ensure_work_root ci-runner
   "
   [ "${status}" -eq 0 ]
   # Existing job directories are left alone.
   [ -d "${WORK}/opt/runners/gpu/work/jit-leftover" ]
+  [ -d "${WORK}/opt/runners/gpu/home/.docker" ]
+}
+
+@test "listener_ensure_home rejects a symbolic link and preserves the target mode" {
+  mkdir -m 0755 "${WORK}/target"
+  ln -s "${WORK}/target" "${WORK}/home"
+  run bash -c '
+    source "$1"
+    _chown() { :; }
+    listener_ensure_home service-user "$2"
+  ' bash "${LIB}" "${WORK}/home"
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"listener HOME is a symbolic link"* ]]
+  [ "$(stat -c %a "${WORK}/target")" = 755 ]
 }
 
 # --- the environment file (the secret) -------------------------------------
@@ -1077,8 +1097,10 @@ teardown() { rm -rf "${WORK}"; }
   [ "$(sed -n 's/^ReadWritePaths=//p' "${unit}")" = '/opt/github-runner-listener/runners/%i' ]
   # HOME inside the writable tree: with ProtectHome the docker CLI's credential
   # helper (docker-credential-pass) cannot stat ~/.password-store and every
-  # image pull exits 126.
-  [ "$(sed -n 's/^Environment=HOME=//p' "${unit}")" = '/opt/github-runner-listener/runners/%i' ]
+  # image pull exits 126. It is a subdir, not RUNNER_HOME itself, because SEC-3
+  # in lib/common.sh refuses RUNNER_HOME==HOME and orphan reaping died (#186).
+  [ "$(sed -n 's/^Environment=HOME=//p' "${unit}")" = '/opt/github-runner-listener/runners/%i/home' ]
+  [ "$(sed -n 's/^Environment=HOME=//p' "${unit}")" != "$(sed -n 's/^ReadWritePaths=//p' "${unit}")" ]
   for setting in \
     'User=ci-runner' 'Group=ci-runner' \
     'WorkingDirectory=/opt/github-runner-listener/listener' \

@@ -58,8 +58,11 @@ ReadWritePaths=/opt/github-runner-listener/runners/%i
 # HOME inside the same writable tree. ProtectHome hides /home/ci-runner, and on
 # a host with docker-credential-pass installed the docker CLI then fails every
 # image pull (cannot stat ~/.password-store) with exit 126. A HOME it can read
-# turns that into "no stored credentials" and an anonymous pull.
-Environment=HOME=/opt/github-runner-listener/runners/%i
+# turns that into "no stored credentials" and an anonymous pull. It is a subdir
+# (the deploy creates it 0700 for the service user), not RUNNER_HOME itself:
+# lib/common.sh (SEC-3) refuses RUNNER_HOME==HOME, which made every orphan
+# reap fail (#186).
+Environment=HOME=/opt/github-runner-listener/runners/%i/home
 
 [Install]
 WantedBy=multi-user.target
