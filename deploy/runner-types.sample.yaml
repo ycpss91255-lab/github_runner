@@ -129,11 +129,12 @@ runner_types:
     # This host's runner group (high availability: same scale_set and labels
     # on every host, one group per host). Omitted = Default.
     # runner_group: ci-<host>
-    # cpu-cores-* (ADR-0006): a job adds ONE of them to runs-on to declare how
-    # many cores it uses; no label costs 1 core and cpu-cores-all runs alone.
-    # A job's labels must be a subset of these, so every value a workflow may
-    # use is listed. After editing, run `scaleset-admin sync-labels`.
-    labels: [self-hosted, linux, x64, cpu, cpu-cores-1, cpu-cores-2, cpu-cores-4, cpu-cores-8, cpu-cores-all]
+    # Job size (ADR-0006): a job adds cpu-cores-<N> to runs-on to declare its
+    # cores (no label = 1), and ram-gb-<N> only when it needs other than 4 GB
+    # per core. Values above the host run the job alone. A job's labels must be
+    # a subset of these, so every allowed value is listed. GitHub fixes labels
+    # at creation: after editing, recreate the scale set (deploy/README.md).
+    labels: [self-hosted, linux, x64, cpu, cpu-cores-1, cpu-cores-2, cpu-cores-4, cpu-cores-8, cpu-cores-16, cpu-cores-32, cpu-cores-64, cpu-cores-96, cpu-cores-all, ram-gb-1, ram-gb-2, ram-gb-4, ram-gb-8, ram-gb-16, ram-gb-32, ram-gb-64, ram-gb-128, ram-gb-256, ram-gb-512, ram-gb-1024, ram-gb-2048, ram-gb-all]
     # actions-runner 2.338.2
     image: ghcr.io/ycpss91255-lab/runner-cpu@sha256:15a5cc68b51769a21e35b641328a6a329a6a9f5533ca7eb42b7b47ba37749934
     # Enable only for trusted jobs that need the host Docker daemon.
