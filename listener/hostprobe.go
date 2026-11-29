@@ -21,11 +21,13 @@ const (
 )
 
 // HostResources is a single live reading of the host's free headroom per
-// resource (a fraction in [0,1]; 1.0 = fully free), plus Cores: the host's core
-// count, the unit jobs declare their CPU cost in (ADR-0006).
+// resource (a fraction in [0,1]; 1.0 = fully free), plus Cores and MemGB: the
+// host's core count and total memory in GiB, the units jobs declare their size
+// in (ADR-0006).
 type HostResources struct {
 	Free  map[Resource]float64
 	Cores float64
+	MemGB float64
 }
 
 // CommandHostProbe is the production HostProbe: it reads raw /proc figures from
@@ -96,6 +98,7 @@ func (p CommandHostProbe) Probe(ctx context.Context) (HostResources, error) {
 			ResourceMem: vals["mem_available_kb"] / memTotal,
 		},
 		Cores: nproc,
+		MemGB: memTotal / (1024 * 1024),
 	}, nil
 }
 
@@ -112,35 +115,64 @@ func (h HostResources) Binding() (Resource, float64) {
 	return res, free
 }
 
-// coresLabelPrefix starts the runs-on label a job declares its CPU cost with
-// (ADR-0006): cpu-cores-<N> or cpu-cores-all.
-const coresLabelPrefix = "cpu-cores-"
+// The runs-on labels a job declares its size with (ADR-0006): cpu-cores-<N> or
+// cpu-cores-all, and optionally ram-gb-<N> or ram-gb-all.
+const (
+	coresLabelPrefix = "cpu-cores-"
+	ramLabelPrefix   = "ram-gb-"
+	// defaultGBPerCore is the RAM a job holds per declared core when it
+	// declares no ram-gb-*: the ratio of GitHub's larger runners and the ARC
+	// classes (4 cores / 16 GB).
+	defaultGBPerCore = 4
+)
 
-// jobCores is the CPU cost, in cores, a job declares through its runs-on
-// labels. No declaration (or an unreadable one) costs 1 core; "all" and any N
-// above the budget cost the whole budget; several declarations take the
-// largest. Labels match case-insensitively, as GitHub routes them.
-func jobCores(labels []string, budget int) int {
-	cost := 0
+// jobSize is a job's declared cost: cores and GiB.
+type jobSize struct {
+	cores, gb int
+}
+
+// defaultJob is the size of a job that declares nothing, and the size the
+// capacity advertised ahead of an assignment assumes.
+var defaultJob = jobSize{cores: 1, gb: defaultGBPerCore}
+
+// declared returns the largest value among labels with the given prefix:
+// "all" (and any N above the budget) is the budget, unreadable values are
+// skipped, and ok is false when nothing usable was declared. Labels match
+// case-insensitively, as GitHub routes them.
+func declared(labels []string, prefix string, budget int) (n int, ok bool) {
 	for _, label := range labels {
-		v, ok := strings.CutPrefix(strings.ToLower(label), coresLabelPrefix)
-		if !ok {
+		v, has := strings.CutPrefix(strings.ToLower(label), prefix)
+		if !has {
 			continue
 		}
-		n := budget
+		val := budget
 		if v != "all" {
 			parsed, err := strconv.Atoi(v)
 			if err != nil || parsed < 1 {
 				continue
 			}
-			n = min(parsed, budget)
+			val = min(parsed, budget)
 		}
-		cost = max(cost, n)
+		n, ok = max(n, val), true
 	}
-	if cost == 0 {
-		return 1
+	return n, ok
+}
+
+// jobCores is the CPU cost, in cores, a job declares. No declaration costs 1.
+func jobCores(labels []string, budget int) int {
+	if n, ok := declared(labels, coresLabelPrefix, budget); ok {
+		return n
 	}
-	return cost
+	return 1
+}
+
+// jobRAM is the RAM cost, in GiB, a job declares. No declaration costs
+// defaultGBPerCore per declared core; either way it is clamped to the budget.
+func jobRAM(labels []string, cores, budget int) int {
+	if n, ok := declared(labels, ramLabelPrefix, budget); ok {
+		return n
+	}
+	return min(cores*defaultGBPerCore, budget)
 }
 
 // coreBudget is how many cores jobs may declare at once: the host's cores less
@@ -149,26 +181,41 @@ func coreBudget(h HostResources, reserve float64) int {
 	return max(1, int(math.Floor(h.Cores*(1-reserve)+1e-9)))
 }
 
-// admits reports whether a job costing cost cores may start beside the cores
-// already committed to running jobs. The declared cores must fit the budget;
-// CPU free from loadavg must still keep the reserve, which catches load the
-// listener did not start and jobs that use more than they declare; memory must
-// keep the reserve. Committed cores are counted at dispatch, so a burst is
-// charged at once instead of waiting for loadavg to catch up (#163).
-func admits(h HostResources, committed, cost int, reserve float64) bool {
-	fits := committed+cost <= coreBudget(h, reserve)
+// memBudget is the same for RAM, in GiB.
+func memBudget(h HostResources, reserve float64) int {
+	return max(1, int(math.Floor(h.MemGB*(1-reserve)+1e-9)))
+}
+
+// clampSize bounds a declared size to the host's budgets, so a job declaring
+// more than the host has holds exactly the whole budget and runs alone.
+func clampSize(h HostResources, size jobSize, reserve float64) jobSize {
+	return jobSize{
+		cores: min(size.cores, coreBudget(h, reserve)),
+		gb:    min(size.gb, memBudget(h, reserve)),
+	}
+}
+
+// admits reports whether a job of the given size may start beside what is
+// already committed to running jobs. Its cores and GiB must each fit their
+// budget, CPU free from loadavg must still keep the reserve (load the listener
+// did not start, and jobs using more than they declare), and so must memory.
+// Sizes are committed at dispatch, so a burst is charged at once instead of
+// waiting for loadavg to catch up (#163).
+func admits(h HostResources, committed, cost jobSize, reserve float64) bool {
+	fits := committed.cores+cost.cores <= coreBudget(h, reserve) &&
+		committed.gb+cost.gb <= memBudget(h, reserve)
 	cpuOK := h.Free[ResourceCPU] >= reserve
 	memOK := h.Free[ResourceMem] >= reserve
 	return fits && cpuOK && memOK
 }
 
-// admitCount returns how many ADDITIONAL one-core jobs fit now, clamped to
+// admitCount returns how many ADDITIONAL default-size jobs fit now, clamped to
 // ceiling. A job's declared size is only known once GitHub assigns it, so the
-// capacity advertised ahead of that assumes the default cost; a larger job
-// waits in admitOne until its cores fit.
-func admitCount(h HostResources, committed int, reserve float64, ceiling int) int {
+// capacity advertised ahead of that assumes defaultJob; a larger job waits in
+// admitOne until it fits.
+func admitCount(h HostResources, committed jobSize, reserve float64, ceiling int) int {
 	n := 0
-	for n < ceiling && admits(h, committed+n, 1, reserve) {
+	for n < ceiling && admits(h, jobSize{committed.cores + n*defaultJob.cores, committed.gb + n*defaultJob.gb}, defaultJob, reserve) {
 		n++
 	}
 	return n
