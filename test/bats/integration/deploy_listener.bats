@@ -736,6 +736,7 @@ _assert_migration_failure_note() {
   [ -d "${runner_home}/work" ]
   [ "${runner_home}" = "${PREFIX}/runners/gpu" ]
   grep -qxF "ReadWritePaths=${PREFIX}/runners/%i" "${unit}"
+  grep -qxF "Environment=HOME=${PREFIX}/runners/%i" "${unit}"
   grep -qxF "ExecStart=${PREFIX}/bin/scaleset-listener" "${unit}"
   grep -qxF "WorkingDirectory=${PREFIX}/listener" "${unit}"
   grep -qxF "EnvironmentFile=${ETC}/%i.env" "${unit}"
