@@ -20,13 +20,22 @@ setup() {
   [ "${status}" -eq 0 ]
 }
 
-@test "the runner-type sample defines the concrete GPU type with auto concurrency (#113)" {
+@test "the runner-type sample defines the concrete GPU type with vram concurrency (#113/#180)" {
   run grep -E '^[[:space:]]*-[[:space:]]*name:[[:space:]]*gpu' "${DEPLOY}"
   [ "${status}" -eq 0 ]
   run grep -E '^[[:space:]]*scale_set:[[:space:]]*gpu$' "${DEPLOY}"
   [ "${status}" -eq 0 ]
-  run grep -E 'mode:[[:space:]]*auto' "${DEPLOY}"
+  run grep -E 'mode:[[:space:]]*vram' "${DEPLOY}"
   [ "${status}" -eq 0 ]
+  run grep -E 'mode:[[:space:]]*auto' "${DEPLOY}"
+  [ "${status}" -ne 0 ]
+}
+
+@test "the gpu sample lists every vram-gb-* label a job may declare (#180)" {
+  labels="$(sed -n '/name: gpu/,/name: cpu/p' "${DEPLOY}" | grep -E '^[[:space:]]*labels:')"
+  for v in 1 2 4 8 16 32 64 128 all; do
+    [[ "${labels}" == *"vram-gb-${v},"* || "${labels}" == *"vram-gb-${v}]"* ]]
+  done
 }
 
 @test "the runner-type sample defines a second type (#112) so two types run without code change" {

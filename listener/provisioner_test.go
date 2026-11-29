@@ -287,3 +287,44 @@ func TestContainerProvisionerDockerSocketEnv(t *testing.T) {
 		})
 	}
 }
+
+// A job pinned to a GPU (#180) passes the GPU index and its declared VRAM as
+// explicit environment: RUNNER_GPU makes the bash seam set
+// NVIDIA_VISIBLE_DEVICES to that GPU only, and RUNNER_VRAM_GB goes into the
+// job's ledger record.
+func TestContainerProvisionerPassesGPUAsEnv(t *testing.T) {
+	capFile := filepath.Join(t.TempDir(), "env")
+	script := writeScript(t, "#!/usr/bin/env bash\n"+
+		"printf 'GPU=[%s] VRAM=[%s]\\n' \"${RUNNER_GPU-<unset>}\" \"${RUNNER_VRAM_GB-<unset>}\" > '"+capFile+"'\n")
+	p := &ContainerProvisioner{Script: script}
+	if err := p.Provision(context.Background(), ProvisionRequest{
+		JobID: "job-gpu", Image: "img", EncodedJITConfig: "ENC", GPU: 1, VRAMGB: 8,
+	}); err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	got, _ := os.ReadFile(capFile)
+	if strings.TrimSpace(string(got)) != "GPU=[1] VRAM=[8]" {
+		t.Errorf("GPU env = %q, want GPU=[1] VRAM=[8]", string(got))
+	}
+}
+
+// A job that is not pinned (GPU -1: a cpu job, or the GPU fail-safe) exports
+// both as EXPLICIT empty values, overriding anything the listener inherited,
+// so the bash seam adds no NVIDIA_VISIBLE_DEVICES.
+func TestContainerProvisionerUnpinnedJobExportsEmptyGPU(t *testing.T) {
+	t.Setenv("RUNNER_GPU", "7")
+	t.Setenv("RUNNER_VRAM_GB", "99")
+	capFile := filepath.Join(t.TempDir(), "env")
+	script := writeScript(t, "#!/usr/bin/env bash\n"+
+		"printf 'GPU=[%s] VRAM=[%s]\\n' \"${RUNNER_GPU-<unset>}\" \"${RUNNER_VRAM_GB-<unset>}\" > '"+capFile+"'\n")
+	p := &ContainerProvisioner{Script: script}
+	if err := p.Provision(context.Background(), ProvisionRequest{
+		JobID: "job-cpu", Image: "img", EncodedJITConfig: "ENC", GPU: -1,
+	}); err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	got, _ := os.ReadFile(capFile)
+	if strings.TrimSpace(string(got)) != "GPU=[] VRAM=[]" {
+		t.Errorf("unpinned GPU env = %q, want GPU=[] VRAM=[]", string(got))
+	}
+}

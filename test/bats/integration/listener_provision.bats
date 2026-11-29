@@ -547,3 +547,68 @@ assert_invalid_workdir() {
   [ "$(stat -c %a -- "${RUNNER_WORK_ROOT}")" = 700 ]
   [ ! -e "${RUNNER_JOB_WORKDIR}" ]
 }
+
+# --- #180 peak VRAM in the ledger -------------------------------------------
+# A job pinned to a GPU records that GPU's index, the VRAM it declared, and the
+# peak VRAM in use on that GPU while it ran. The peak is for the WHOLE GPU (a
+# per-job figure is not attributable: Vulkan/graphics contexts such as
+# Isaac/Kit do not show in --query-compute-apps). nvidia-smi is a PATH stub.
+
+make_nvidia_smi() {
+  cat >"${STUB}/nvidia-smi" <<EOF2
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >> "${WORK}/nvidia-smi.args"
+printf '%s\n' "${1}"
+exit ${2:-0}
+EOF2
+  chmod +x "${STUB}/nvidia-smi"
+}
+
+@test "provision-job.sh records the GPU, declared VRAM and GPU peak VRAM in the ledger (#180)" {
+  make_nvidia_smi 4096
+  jf=$(jit_file ENC)
+  RUNNER_GPU=1 RUNNER_VRAM_GB=8 run "${SCRIPT}" job-vram "${jf}" img
+  [ "${status}" -eq 0 ]
+  grep -q 'job_id=job-vram' "${RUNNER_HISTORY_LEDGER}"
+  grep -q 'gpu_index=1' "${RUNNER_HISTORY_LEDGER}"
+  grep -q 'vram_declared_gb=8' "${RUNNER_HISTORY_LEDGER}"
+  grep -q 'gpu_used_peak_mib=4096' "${RUNNER_HISTORY_LEDGER}"
+  # The sampler reads the chosen GPU only.
+  grep -qxF -- '--query-gpu=memory.used' "${WORK}/nvidia-smi.args"
+  grep -A1 -xF -- '-i' "${WORK}/nvidia-smi.args" | grep -qxF -- '1'
+}
+
+@test "provision-job.sh records no GPU fields and never runs nvidia-smi for an unpinned job (#180)" {
+  make_nvidia_smi 4096
+  jf=$(jit_file ENC)
+  RUNNER_GPU='' run "${SCRIPT}" job-cpu "${jf}" img
+  [ "${status}" -eq 0 ]
+  grep -q 'job_id=job-cpu' "${RUNNER_HISTORY_LEDGER}"
+  ! grep -q 'gpu_index=' "${RUNNER_HISTORY_LEDGER}"
+  ! grep -q 'gpu_used_peak_mib=' "${RUNNER_HISTORY_LEDGER}"
+  [ ! -e "${WORK}/nvidia-smi.args" ]
+}
+
+@test "provision-job.sh still runs and records the job when the VRAM sampler fails (#180)" {
+  make_nvidia_smi 'NVIDIA-SMI has failed' 9
+  jf=$(jit_file ENC)
+  RUNNER_GPU=0 RUNNER_VRAM_GB=4 run "${SCRIPT}" job-nosmi "${jf}" img
+  [ "${status}" -eq 0 ]
+  grep -q 'job_id=job-nosmi' "${RUNNER_HISTORY_LEDGER}"
+  grep -q 'gpu_index=0' "${RUNNER_HISTORY_LEDGER}"
+  # The peak is numeric or empty, never the tool's error text.
+  ! grep -qE 'gpu_used_peak_mib=[^0-9[:space:]]' "${RUNNER_HISTORY_LEDGER}"
+  # Teardown still happened.
+  run bash -c "ls -d '${RUNNER_WORK_ROOT}'/jit-job-nosmi.* 2>/dev/null | wc -l"
+  [ "${output}" = "0" ]
+}
+
+@test "provision-job.sh keeps the job's exit status when it records GPU fields (#180)" {
+  make_nvidia_smi 2048
+  export CLI_RC=5
+  jf=$(jit_file ENC)
+  RUNNER_GPU=0 RUNNER_VRAM_GB=2 run "${SCRIPT}" job-vfail "${jf}" img
+  [ "${status}" -eq 5 ]
+  grep -q 'exit_status=5' "${RUNNER_HISTORY_LEDGER}"
+  grep -q 'gpu_used_peak_mib=2048' "${RUNNER_HISTORY_LEDGER}"
+}

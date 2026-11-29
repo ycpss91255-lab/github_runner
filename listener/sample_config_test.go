@@ -2,6 +2,7 @@ package listener
 
 import (
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -39,8 +40,11 @@ func TestSampleConfigLoads(t *testing.T) {
 	if gpu.ScaleSet == "" || len(gpu.Devices) == 0 || gpu.Image == "" {
 		t.Errorf("gpu type under-specified: %+v", gpu)
 	}
-	if !gpu.Concurrency.DeviceSized() {
-		t.Error("gpu type should use device-sized concurrency (= GPU count, #113)")
+	if !gpu.Concurrency.VRAMShared() {
+		t.Error("gpu type should admit jobs by declared VRAM (mode: vram, #180)")
+	}
+	if gpu.Concurrency.Reserve != 20 {
+		t.Errorf("gpu reserve = %d, want 20 (#180)", gpu.Concurrency.Reserve)
 	}
 }
 
@@ -71,12 +75,10 @@ func TestCPUTypeImageIsDigestPinned(t *testing.T) {
 	}
 }
 
-// The GPU type's auto concurrency derives the worker-pool bound from the GPU
-// count (#113): with the GPU detector stubbed to report 2 GPUs, the listener
-// sizes its pool to 2 -- no real hardware needed. This is the AFK proof that the
-// concrete GPU config's auto-concurrency works end to end (config -> instance ->
-// resolved bound); a live GPU job actually running is the operator step.
-func TestGPUTypeAutoConcurrencyFromGPUCount(t *testing.T) {
+// The GPU type admits jobs by declared VRAM (#180): it attaches the GPU probe,
+// not the device detector, so with two GPUs stubbed two whole-GPU jobs fit, and
+// the pool's safety ceiling is the host CPU count. No real hardware needed.
+func TestGPUTypeVRAMConcurrency(t *testing.T) {
 	types, err := LoadConfig(sampleConfigPath(t))
 	if err != nil {
 		t.Fatalf("load sample: %v", err)
@@ -87,12 +89,48 @@ func TestGPUTypeAutoConcurrencyFromGPUCount(t *testing.T) {
 			gpu = rt
 		}
 	}
-	// Stub the GPU detector at 2 GPUs.
-	inst := gpu.Instance(InstanceDeps{Detector: stubDetector{count: 2}})
-	l := New(nil, nil, nil, inst.Config)
-	if l.bound != 2 {
-		t.Errorf("GPU pool bound = %d, want 2 (one slot per detected GPU)", l.bound)
+	gp := stubGPUProbe{gpus: []GPU{rtx5090(0, 0), rtx5090(1, 0)}}
+	inst := gpu.Instance(InstanceDeps{Detector: stubDetector{count: 2}, GPUProbe: gp})
+	if inst.Config.GPUProbe == nil || inst.Config.DeviceDetector != nil {
+		t.Fatalf("gpu instance should attach the GPU probe only, got %+v", inst.Config)
 	}
+	l := New(nil, nil, nil, inst.Config)
+	if l.bound != runtime.NumCPU() {
+		t.Errorf("GPU pool bound = %d, want runtime.NumCPU() = %d", l.bound, runtime.NumCPU())
+	}
+	if got := l.capacityFor(0); got != 2 {
+		t.Errorf("capacity over two idle GPUs = %d, want 2", got)
+	}
+}
+
+// A job's runs-on labels must be a subset of the scale set's, so the gpu sample
+// lists every allowed vram-gb-* value (#180).
+func TestGPUTypeListsVRAMLabels(t *testing.T) {
+	types, err := LoadConfig(sampleConfigPath(t))
+	if err != nil {
+		t.Fatalf("load sample: %v", err)
+	}
+	for _, rt := range types {
+		if rt.Name != "gpu" {
+			continue
+		}
+		have := map[string]bool{}
+		for _, l := range rt.Labels {
+			have[l] = true
+		}
+		for _, v := range []string{"1", "2", "4", "8", "16", "32", "64", "128", "all"} {
+			if !have["vram-gb-"+v] {
+				t.Errorf("gpu labels %v miss vram-gb-%s", rt.Labels, v)
+			}
+		}
+		for _, l := range []string{"self-hosted", "linux", "x64", "gpu", "cuda"} {
+			if !have[l] {
+				t.Errorf("gpu labels %v lost the routing label %q", rt.Labels, l)
+			}
+		}
+		return
+	}
+	t.Fatal("sample config is missing the gpu runner type")
 }
 
 // GitHub stops dispatching jobs to runners with auto-update disabled once a
