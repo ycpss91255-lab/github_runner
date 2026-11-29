@@ -74,17 +74,9 @@ setup() {
   [ "${status}" -eq 0 ]
 }
 
-@test "the fleet runbook exists and is linked from troubleshooting and the deploy README" {
-  [ -f "${ROOT}/doc/runbook/FLEET.md" ]
-  run grep -F '](FLEET.md)' "${ROOT}/doc/runbook/TROUBLESHOOTING.md"
-  [ "${status}" -eq 0 ]
-  run grep -F '](../doc/runbook/FLEET.md)' "${ROOT}/deploy/README.md"
-  [ "${status}" -eq 0 ]
-}
-
-@test "the fleet runbook carries the restore log and the failover finding" {
-  run grep -E '^## Restore log' "${ROOT}/doc/runbook/FLEET.md"
-  [ "${status}" -eq 0 ]
-  run grep -iF 'requeued' "${ROOT}/doc/runbook/FLEET.md"
-  [ "${status}" -eq 0 ]
+@test "the fleet record stays out of the repository" {
+  # It names hosts, addresses and accounts, so it is kept by the operator.
+  [ ! -e "${ROOT}/doc/runbook/FLEET.md" ]
+  run grep -rIF --exclude-dir=.git --exclude-dir=test 'runbook/FLEET.md' "${ROOT}"
+  [ "${status}" -eq 1 ]
 }

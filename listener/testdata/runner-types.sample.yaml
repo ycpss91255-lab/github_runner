@@ -82,7 +82,7 @@ runner_types:
   # precisely (no --privileged); the baseline container hardening + the ADR-0011
   # approval gate keep unapproved untrusted code off this rootful device host.
   - name: gpu
-    # Fleet pattern (doc/runbook/FLEET.md): every host serves a scale set
+    # Fleet pattern (deploy/README.md): every host serves a scale set
     # named after its type, in its own runner group, with identical labels,
     # so a job assigned to a stopped host is requeued to another one.
     scale_set: gpu
