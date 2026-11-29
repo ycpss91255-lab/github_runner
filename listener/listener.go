@@ -12,7 +12,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"log"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -475,8 +474,7 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 		if len(pending) > 0 {
 			labels = pending[0].RequestLabels
 		}
-		cores := jobCores(labels, math.MaxInt32)
-		cost := jobSize{cores: cores, gb: jobRAM(labels, cores, math.MaxInt32)}
+		cost := jobSizeOf(labels)
 		// Wait for local reserve headroom before starting each runner.
 		if l.probe != nil && !l.admitOne(ctx, cost) {
 			return nil
