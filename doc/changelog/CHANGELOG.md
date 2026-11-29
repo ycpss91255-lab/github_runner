@@ -8,6 +8,10 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **CPU jobs declare RAM too** (ADR-0006 amended, #175): RAM defaults to 4 GB
+  per declared core, and `ram-gb-<N>` or `ram-gb-all` sets it. The listener
+  charges both cores and GB against per-host budgets. The cpu sample type now
+  lists `cpu-cores-1` to `-96` and `ram-gb-1` to `-2048`, each with `all`.
 - **CPU jobs declare the cores they use** (ADR-0006, #170): add
   `cpu-cores-<N>` or `cpu-cores-all` to `runs-on`. The listener charges those
   cores against `floor(nproc * (1 - reserve))` and starts a job only while
