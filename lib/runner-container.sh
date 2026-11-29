@@ -254,7 +254,10 @@ runner_container_run() {
   if [[ -n "${RUNNER_VRAM_GB}" ]]; then
     gpu_args+=(--env "RUNNER_VRAM_GB=${RUNNER_VRAM_GB}")
   fi
-  if [[ -n "${RUNNER_VRAM_TOTAL_GB}" ]]; then
+  # The card total only goes with a known budget: "unknown" or no budget means
+  # there is nothing to take a fraction of, so no total is delivered.
+  if [[ -n "${RUNNER_VRAM_GB}" && "${RUNNER_VRAM_GB}" != unknown &&
+        -n "${RUNNER_VRAM_TOTAL_GB}" ]]; then
     gpu_args+=(--env "RUNNER_VRAM_TOTAL_GB=${RUNNER_VRAM_TOTAL_GB}")
   fi
   # Deliver the single-use JIT credential to the container OFF the host argv
