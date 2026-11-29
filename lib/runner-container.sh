@@ -66,6 +66,13 @@
 # dropping a runtime the operator asked for.
 : "${RUNNER_RUNTIME:=}"
 
+# GPU pin (#180, ADR-0007): the index of the one GPU a shared-GPU (mode: vram)
+# job was admitted to. The gpu image sets NVIDIA_VISIBLE_DEVICES=all, so the
+# nvidia runtime would hand the job every GPU whatever --device says; a
+# non-empty value adds `--env NVIDIA_VISIBLE_DEVICES=<index>` to override it.
+# EMPTY (every cpu job, and the GPU fail-safe) adds nothing.
+: "${RUNNER_GPU:=}"
+
 # The runner's home INSIDE the image: where the bundled actions/runner (run.sh,
 # config.sh, bin/) lives and where the job runs from. Both the self-built images
 # (images/runner-base.Dockerfile: WORKDIR /home/runner, USER runner) and the
@@ -232,6 +239,12 @@ runner_container_run() {
   if [[ -n "${RUNNER_RUNTIME}" ]]; then
     runtime_args=(--runtime "${RUNNER_RUNTIME}")
   fi
+  # GPU pin: an engine flag on the argv (an index, not a secret), never part of
+  # the credential env-file below.
+  local -a gpu_args=()
+  if [[ -n "${RUNNER_GPU}" ]]; then
+    gpu_args=(--env "NVIDIA_VISIBLE_DEVICES=${RUNNER_GPU}")
+  fi
   # Deliver the single-use JIT credential to the container OFF the host argv
   # (#136, restores the ADR-0003 invariant). Splicing `--jitconfig "${encoded}"`
   # directly onto the host `<cli> run ...` argv put the credential in the HOST
@@ -313,6 +326,7 @@ runner_container_run() {
     "${socket_args[@]}" \
     "${device_args[@]}" \
     "${runtime_args[@]}" \
+    "${gpu_args[@]}" \
     "${id_args[@]}" \
     --env-file "${env_file}" \
     -w "${RUNNER_CONTAINER_HOME}" \

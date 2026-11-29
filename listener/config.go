@@ -76,16 +76,18 @@ type RunnerType struct {
 // reactive live-admission (ADR-0005, #163): the listener admits each job
 // against live per-resource headroom, keeping Reserve percent free, so the
 // concurrent-runner count emerges rather than being configured. A GPU type opts
-// into device-count sizing with an explicit mode: auto (#164 covers reactive
-// GPU/VRAM).
+// into device-count sizing with an explicit mode: auto, or into shared-GPU
+// admission by declared VRAM with mode: vram (#180, ADR-0007).
 type Concurrency struct {
-	// Mode is "auto" (size from a detected host device count -- GPU) or empty
+	// Mode is "auto" (size from a detected host device count -- GPU), "vram"
+	// (admit gpu jobs by the VRAM they declare, per GPU -- #180), or empty
 	// (reactive CPU/RAM live-admission, the default).
 	Mode string `yaml:"mode"`
 	// Reserve is the percent of each resource to keep free under reactive
-	// admission. Zero means the default (defaultReservePercent); it is
-	// upward-only -- an operator raises it to leave more headroom for co-tenant
-	// work, and values 1..9 are rejected.
+	// admission. Zero means the default (defaultReservePercent, or
+	// defaultVRAMReservePercent for mode: vram); it is upward-only -- an
+	// operator raises it to leave more headroom for co-tenant work, and values
+	// below the mode's floor (10, or 20 for vram) are rejected.
 	Reserve int `yaml:"reserve"`
 }
 
@@ -106,14 +108,26 @@ func (c Concurrency) DeviceSized() bool {
 	return c.Mode == concurrencyAuto
 }
 
+// VRAMShared reports whether this type admits gpu jobs by the VRAM they
+// declare, several to a GPU when their declarations fit (mode: vram, #180).
+func (c Concurrency) VRAMShared() bool {
+	return c.Mode == concurrencyVRAM
+}
+
 const (
 	concurrencyAuto = "auto"
+	concurrencyVRAM = "vram"
 
 	// defaultReservePercent is the per-resource headroom kept free when a
 	// reactive type does not set Reserve; minReservePercent is the floor an
 	// explicit Reserve may not go below (Reserve is upward-only).
 	defaultReservePercent = 10
 	minReservePercent     = 10
+
+	// The same for VRAM under mode: vram (#180). Stricter than the cpu floor:
+	// a VRAM overshoot is an OOM, not a slowdown.
+	defaultVRAMReservePercent = 20
+	minVRAMReservePercent     = 20
 )
 
 // config is the on-disk YAML document: a single top-level runner_types list.
@@ -259,15 +273,22 @@ func validateBuildTool(tool string) error {
 }
 
 // validateConcurrency checks the per-type concurrency block: the mode must be
-// recognised (empty = reactive, or "auto" = device-sized), and an explicit
-// reserve must be at or above the upward-only minimum. The removed "fixed" mode
+// recognised (empty = reactive, "auto" = device-sized, or "vram" = shared-GPU
+// admission), and an explicit reserve must be at or above the mode's
+// upward-only minimum. The removed "fixed" mode
 // now fails closed, so a stale config surfaces a clear migration error.
 func validateConcurrency(c Concurrency) error {
-	if c.Mode != "" && c.Mode != concurrencyAuto {
-		return fmt.Errorf("unknown concurrency mode %q (want auto, or empty for reactive live-admission)", c.Mode)
+	switch c.Mode {
+	case "", concurrencyAuto, concurrencyVRAM:
+	default:
+		return fmt.Errorf("unknown concurrency mode %q (want auto, vram, or empty for reactive live-admission)", c.Mode)
 	}
-	if c.Reserve != 0 && c.Reserve < minReservePercent {
-		return fmt.Errorf("concurrency reserve is upward-only, minimum %d (got %d)", minReservePercent, c.Reserve)
+	floor := minReservePercent
+	if c.VRAMShared() {
+		floor = minVRAMReservePercent
+	}
+	if c.Reserve != 0 && c.Reserve < floor {
+		return fmt.Errorf("concurrency reserve is upward-only, minimum %d for mode %q (got %d)", floor, c.Mode, c.Reserve)
 	}
 	return nil
 }

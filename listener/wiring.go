@@ -29,12 +29,14 @@ type Instance struct {
 }
 
 // InstanceDeps are the shared host-inspection seams wired into every instance:
-// the GPU device detector for mode: auto types, and the reactive host probe for
-// the default (reactive live-admission) types. Either may be nil, in which case
-// the listener falls back to its conservative default bound.
+// the GPU device detector for mode: auto types, the per-GPU VRAM probe for
+// mode: vram types (#180), and the reactive host probe for the default
+// (reactive live-admission) types. Any may be nil, in which case the listener
+// falls back to its conservative default bound.
 type InstanceDeps struct {
 	Detector  DeviceDetector
 	HostProbe HostProbe
+	GPUProbe  GPUProbe
 }
 
 // Instance maps this runner type to its scale-set listener inputs. Concurrency
@@ -51,9 +53,13 @@ func (rt RunnerType) Instance(deps InstanceDeps) Instance {
 		BuildTool:    rt.BuildTool,
 		DockerSocket: rt.DockerSocket,
 	}
-	if rt.Concurrency.DeviceSized() {
+	switch {
+	case rt.Concurrency.VRAMShared():
+		cfg.GPUProbe = deps.GPUProbe
+		cfg.Reserve = rt.Concurrency.Reserve
+	case rt.Concurrency.DeviceSized():
 		cfg.DeviceDetector = deps.Detector
-	} else {
+	default:
 		cfg.HostProbe = deps.HostProbe
 		cfg.Reserve = rt.Concurrency.Reserve
 	}
