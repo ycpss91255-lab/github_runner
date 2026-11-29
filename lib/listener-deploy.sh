@@ -108,6 +108,8 @@ listener_type_paths() {
   LISTENER_UNIT_NAME="scaleset-listener@${LISTENER_TYPE}.service"
   LISTENER_RUNNER_HOME="${LISTENER_PREFIX}/runners/${LISTENER_TYPE}"
   LISTENER_WORK_ROOT="${LISTENER_RUNNER_HOME}/work"
+  # The unit's Environment=HOME (#186): a subdir, never RUNNER_HOME itself.
+  LISTENER_HOME="${LISTENER_RUNNER_HOME}/home"
 }
 
 # --- the admin tool ---------------------------------------------------------
@@ -306,6 +308,17 @@ listener_ensure_engine_access() {
 
 # --- the runner state tree ---------------------------------------------------
 
+# The unit's private HOME lives inside RUNNER_HOME so SEC-3 can permit reaping.
+listener_ensure_home() {
+  local user=$1 home=$2
+  if [[ -L ${home} ]]; then
+    printf 'FAIL: listener HOME is a symbolic link: %s\n' "${home}" >&2
+    return 1
+  fi
+  install -d -m 0700 "${home}"
+  _chown "${user}:${user}" "${home}"
+}
+
 # systemd requires the writable directory to exist before starting the unit.
 # Own the shared parent too so the service user can traverse it. Avoid
 # recursive ownership changes because jobs and other types already live here.
@@ -313,7 +326,8 @@ listener_ensure_work_root() {
   local user=$1 parent="${LISTENER_PREFIX}/runners"
   install -d -m 0750 "${parent}" "${LISTENER_RUNNER_HOME}" "${LISTENER_WORK_ROOT}"
   _chown "${user}:${user}" "${parent}" "${LISTENER_RUNNER_HOME}" "${LISTENER_WORK_ROOT}"
-  echo "  work root:        ${LISTENER_WORK_ROOT} (owned by ${user})"
+  listener_ensure_home "${user}" "${LISTENER_HOME}"
+  echo "  work root:        ${LISTENER_WORK_ROOT}, home ${LISTENER_HOME} (owned by ${user})"
 }
 
 # --- the environment file (the secret) --------------------------------------
@@ -452,7 +466,7 @@ listener_install_unit() {
 }
 
 listener_deploy_template() (
-  local src=$1 user=$2 rendered prefix etc replacing=0 active_units unit
+  local src=$1 user=$2 rendered prefix etc replacing=0 active_units unit env_file type runner_home
   rendered=$(mktemp)
   trap 'rm -f -- "${rendered}"' EXIT
 
@@ -468,7 +482,20 @@ listener_deploy_template() (
   if listener_unit_current "${rendered}" "${LISTENER_UNIT_PATH}"; then
     echo "  systemd unit:     ${LISTENER_UNIT_PATH} already current, skipped"
   else
-    [[ ! -f ${LISTENER_UNIT_PATH} ]] || replacing=1
+    if [[ -f ${LISTENER_UNIT_PATH} ]]; then
+      replacing=1
+      # The shared template also changes HOME for installed sibling instances.
+      # Prepare their directories before installing it, including inactive units.
+      for env_file in "${LISTENER_ETC}"/*.env; do
+        [[ -f ${env_file} && ${env_file} != "${LISTENER_ENV_FILE}" ]] || continue
+        type=${env_file##*/}
+        type=${type%.env}
+        listener_valid_type_name "${type}" || continue
+        runner_home="${LISTENER_PREFIX}/runners/${type}"
+        [[ -d ${runner_home} ]] || continue
+        listener_ensure_home "${user}" "${runner_home}/home"
+      done
+    fi
     listener_install_unit "${rendered}" "${LISTENER_UNIT_PATH}"
     if (( replacing )); then
       active_units=$(_systemctl list-units --type=service --state=active --no-legend --plain --full --no-pager 'scaleset-listener@*.service')
