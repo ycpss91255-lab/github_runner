@@ -223,7 +223,9 @@ concurrency); adding a type is a new entry, not a code change.
 Concurrency is reactive live-admission by default — the count is derived from
 live host headroom, not configured, and the only knob is `reserve` percent
 ([ADR-0005](../doc/adr/0005-reactive-live-admission.md)); a GPU type opts into
-device-count sizing with `mode: auto`. The Go listener is the authoritative
+shared-GPU admission by declared VRAM with `mode: vram`
+([ADR-0007](../doc/adr/0007-declared-job-vram.md)), and the older one-job-per-GPU
+device-count sizing (`mode: auto`) stays valid. The Go listener is the authoritative
 parser ([ADR-0003](../doc/adr/0003-go-bash-boundary.md)).
 
 **Declaring job cores (cpu types, [ADR-0006](../doc/adr/0006-declared-job-cores.md)).**
@@ -260,6 +262,40 @@ sudo systemctl start scaleset-listener@cpu
 
 `scaleset-admin sync-labels` tries an in-place update first and fails, naming
 these steps, when GitHub keeps the old labels.
+
+**Declaring job VRAM (gpu types, [ADR-0007](../doc/adr/0007-declared-job-vram.md)).**
+A gpu job under `mode: vram` tells the listener how much VRAM it uses with one
+`runs-on` label, so several jobs can share one GPU:
+
+```yaml
+runs-on: [self-hosted, linux, x64, gpu, vram-gb-4]     # 4 GiB, shares a GPU
+runs-on: [self-hosted, linux, x64, gpu, vram-gb-all]   # the whole GPU
+runs-on: [self-hosted, linux, x64, gpu]                # no label: the whole GPU
+```
+
+A job declares `vram-gb-<N>` (1, 2, 4 ... 64, 128 or `all`); several labels
+take the largest, and no label holds the whole GPU, so undeclared jobs still
+run one per GPU. Each GPU has a budget of `floor(vram_gib * (1 - reserve))`
+GiB (25 on an RTX 5090, 12 on an RTX 2000 Ada, at the default reserve of 20,
+which is also the minimum). The listener starts a job on the lowest-index GPU
+where what is running plus its declaration fits the budget and the live free
+VRAM `nvidia-smi` reports, which also counts work the listener did not start,
+is still at least `reserve`. A value above a GPU's budget takes that whole GPU.
+The job is pinned to that GPU: it is handed only its `/dev/nvidia<N>` node (plus
+the shared control nodes) and `NVIDIA_VISIBLE_DEVICES=<N>`, so list every
+`/dev/nvidia<N>` of the host in the type's `devices`. If `nvidia-smi` fails,
+admission falls back to one whole-GPU job per GPU. The vram-gb labels must be
+on the scale set like the cpu ones, so adding them means recreating the gpu set
+as above (`--type gpu`).
+
+Nothing caps a job's real VRAM use (the fleet's GPUs have no MIG, and MPS or
+HAMi limits only CUDA while Isaac/Kit render through Vulkan), shared jobs also
+share the GPU's compute and run slower, and Isaac jobs need `pid: host` (#80).
+To choose N from data, each gpu job's record in the job history ledger
+carries `gpu_index`, `vram_declared_gb` and `gpu_used_peak_mib`. The peak is
+the used VRAM of the whole GPU while the job ran, not of the job alone:
+`nvidia-smi` cannot attribute Vulkan contexts to a process, so read it from a
+run where the job had the GPU to itself.
 
 ```sh
 sudo install -m 0644 deploy/runner-types.sample.yaml \
