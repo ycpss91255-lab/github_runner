@@ -151,6 +151,13 @@ func TestJobRAMFromLabels(t *testing.T) {
 	}
 }
 
+func TestJobSizeOfCPUAllDefaultsRAM(t *testing.T) {
+	host := HostResources{Cores: 8, MemGB: 64}
+	if got, want := clampSize(host, jobSizeOf([]string{"cpu-cores-all"}), 0.10), (jobSize{7, 57}); got != want {
+		t.Errorf("cpu-cores-all size = %+v, want %+v", got, want)
+	}
+}
+
 // The RAM budget mirrors the core budget: total GB less the reserve, floored,
 // never below one.
 func TestMemBudget(t *testing.T) {
@@ -216,6 +223,13 @@ func TestAdmitCountStopsAtBudgetAndCeiling(t *testing.T) {
 	}
 	if got := admitCount(full, jobSize{1, 50}, 0.10, 100); got != 1 {
 		t.Errorf("admitCount 7 GB left = %d, want 1 (RAM binds)", got)
+	}
+}
+
+func TestAdmitCountClampsDefaultJobOnSmallHost(t *testing.T) {
+	host := HostResources{Free: map[Resource]float64{ResourceCPU: 1, ResourceMem: 1}, Cores: 2, MemGB: 3}
+	if got := admitCount(host, jobSize{}, 0.10, 10); got != 1 {
+		t.Errorf("admitCount on a small idle host = %d, want 1", got)
 	}
 }
 

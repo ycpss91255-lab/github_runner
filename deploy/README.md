@@ -586,7 +586,7 @@ runner_types:
   - name: cpu
     scale_set: cpu
     runner_group: ci-kai        # this host's group; omit for Default
-    labels: [self-hosted, linux, x64, cpu, cpu-cores-1, cpu-cores-2, cpu-cores-4, cpu-cores-8, cpu-cores-all]
+    labels: [self-hosted, linux, x64, cpu, cpu-cores-1, cpu-cores-2, cpu-cores-4, cpu-cores-8, cpu-cores-16, cpu-cores-32, cpu-cores-64, cpu-cores-96, cpu-cores-all, ram-gb-1, ram-gb-2, ram-gb-4, ram-gb-8, ram-gb-16, ram-gb-32, ram-gb-64, ram-gb-128, ram-gb-256, ram-gb-512, ram-gb-1024, ram-gb-2048, ram-gb-all]
     image: ghcr.io/ycpss91255-lab/runner-cpu@sha256:<digest>
 ```
 

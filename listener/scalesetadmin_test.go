@@ -41,6 +41,7 @@ type stubAdmin struct {
 	// updateIgnoresLabels mimics GitHub: an update returns success but keeps
 	// the labels the scale set was created with.
 	updateIgnoresLabels bool
+	updateEchoesLabels  bool
 }
 
 func newStubAdmin() *stubAdmin {
@@ -115,6 +116,9 @@ func (s *stubAdmin) UpdateRunnerScaleSet(_ context.Context, id int, set *scalese
 				live.Labels = set.Labels
 			}
 			made := *live
+			if s.updateEchoesLabels {
+				made.Labels = set.Labels
+			}
 			return &made, nil
 		}
 	}
@@ -773,6 +777,19 @@ func TestSyncScaleSetLabelsUpdatesDrift(t *testing.T) {
 	}
 }
 
+func TestSyncScaleSetLabelsReportsReplacementOfEmptyLabels(t *testing.T) {
+	admin := newStubAdmin()
+	admin.seed(42, 1, "gpu-runners")
+
+	res, err := SyncScaleSetLabels(context.Background(), admin, gpuType(), "")
+	if err != nil {
+		t.Fatalf("SyncScaleSetLabels: %v", err)
+	}
+	if res.LiveLabels == nil || len(res.LiveLabels) != 0 {
+		t.Errorf("LiveLabels = %#v, want a non-nil empty slice for the replaced labels", res.LiveLabels)
+	}
+}
+
 // Labels already matching the config issue no update at all.
 func TestSyncScaleSetLabelsNoOpWhenCurrent(t *testing.T) {
 	admin := newStubAdmin()
@@ -815,6 +832,17 @@ func TestSyncScaleSetLabelsFailsWhenGitHubKeepsTheOldLabels(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "delete") || !strings.Contains(err.Error(), "create") {
 		t.Errorf("error %q should name delete and create as the fix", err)
+	}
+}
+
+func TestSyncScaleSetLabelsVerifiesStoredLabels(t *testing.T) {
+	admin := newStubAdmin()
+	admin.updateIgnoresLabels = true
+	admin.updateEchoesLabels = true
+	admin.seed(42, 1, "gpu-runners", "self-hosted", "linux")
+
+	if _, err := SyncScaleSetLabels(context.Background(), admin, gpuType(), ""); err == nil {
+		t.Fatal("the PATCH echoed the desired labels but the stored labels did not change")
 	}
 }
 

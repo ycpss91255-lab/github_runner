@@ -3,6 +3,7 @@ package listener
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -168,6 +169,63 @@ func TestAdmitOneCtxCancelUnblocks(t *testing.T) {
 	if l.admitOne(ctx, jobSize{1, 4}) {
 		t.Fatal("admitOne must return false when the context is cancelled while over the line")
 	}
+}
+
+func TestRecoveredProbeAccountsForRAMChargedDuringFailure(t *testing.T) {
+	release := make(chan struct{})
+	l := New(&fakeSession{}, &recordingMinter{config: "jit"}, &recordingProvisioner{block: release},
+		Config{HostProbe: stubProbe{err: errors.New("probe failed")}, MaxRunners: 20, Reserve: 10})
+	defer func() {
+		close(release)
+		l.wg.Wait()
+	}()
+
+	ctx := context.Background()
+	stats := &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}
+	if err := l.reconcile(ctx, stats, []*scaleset.JobAssigned{assigned(1, "ram", "ram-gb-32")}); err != nil {
+		t.Fatal(err)
+	}
+	l.probe = stubProbe{res: HostResources{
+		Free: map[Resource]float64{ResourceCPU: 1, ResourceMem: 1}, Cores: 16, MemGB: 64,
+	}}
+	// The recovered RAM budget is 57 GiB, of which 32 are already held.
+	if got := l.reactiveCapacity(ctx); got != 6 {
+		t.Errorf("spare capacity after probe recovery = %d, want 6", got)
+	}
+}
+
+func TestReconcileCancellationDoesNotChargeJob(t *testing.T) {
+	for _, slotFull := range []bool{false, true} {
+		t.Run(fmt.Sprintf("slot full=%t", slotFull), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			probe := cancelOnProbe{cancel: cancel, host: HostResources{
+				Free: map[Resource]float64{ResourceCPU: 1, ResourceMem: 1}, Cores: 8, MemGB: 64,
+			}}
+			minter := &recordingMinter{config: "jit"}
+			l := New(&fakeSession{}, minter, &recordingProvisioner{}, Config{HostProbe: probe, MaxRunners: 1})
+			if slotFull {
+				l.sem <- struct{}{}
+			}
+			stats := &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}
+			if err := l.reconcile(ctx, stats, []*scaleset.JobAssigned{assigned(1, "job", "cpu-cores-all", "ram-gb-all")}); err != nil {
+				t.Fatal(err)
+			}
+			if got := l.committedSize(); got != (jobSize{}) {
+				t.Errorf("committed after cancellation = %+v, want zero", got)
+			}
+		})
+	}
+}
+
+type cancelOnProbe struct {
+	cancel context.CancelFunc
+	host   HostResources
+}
+
+func (p cancelOnProbe) Probe(context.Context) (HostResources, error) {
+	p.cancel()
+	return p.host, nil
 }
 
 // heldListen runs one message of assigned jobs against an idle 8-core host
