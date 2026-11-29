@@ -2,7 +2,7 @@
 
 > Serves: Invariant 2 — Defaults fall towards safety
 
-- **Status**: Accepted
+- **Status**: Amended (2026-11-29, #170)
 - **Date**: 2026-09-03
 
 ## Context
@@ -89,6 +89,14 @@ into device-count sizing with an explicit `mode: auto`.
   self-heal, so the breach is a tolerated transient.
 - Reduced surface to maintain: one policy (reserve %) instead of a per-host,
   per-type roster.
+
+## Amendment
+
+2026-11-29, #170: the `1/nproc` footprint and its `(inFlight+1)` discount are
+replaced by declared job cores, recorded in ADR-0006. A job declares
+`cpu-cores-<N>` or `cpu-cores-all` in runs-on, no label costs 1 core, and the
+committed cores must fit `floor(nproc * (1 - reserve))`. The rest of this
+record stands.
 
 ## References
 

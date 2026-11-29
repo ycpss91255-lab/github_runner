@@ -8,6 +8,13 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **CPU jobs declare the cores they use** (ADR-0006, #170): add
+  `cpu-cores-<N>` or `cpu-cores-all` to `runs-on`. The listener charges those
+  cores against `floor(nproc * (1 - reserve))` and starts a job only while
+  they fit. No label costs 1 core, and `cpu-cores-all` runs alone. The cpu
+  sample type now lists `cpu-cores-1`, `-2`, `-4`, `-8` and `-all`.
+- **`scaleset-admin sync-labels`** rewrites a live scale set's labels to the
+  config without deleting it.
 - **Fleet runbook.** `doc/runbook/FLEET.md` records the interim scale-set
   listener fleet as deployed on 2026-11-28 (hosts, runner groups, pinned
   images, the verified failover behaviour, smoke commands, the Docker GC
@@ -142,6 +149,10 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Reactive admission no longer charges `1/nproc` per job** (ADR-0005
+  amended): an undeclared job costs one whole core against the core budget,
+  so an idle 8-core host still takes 7 of them, but whole-host jobs that say
+  `cpu-cores-all` now run one at a time.
 - **Instrumented coverage runs in the merge queue, not on PRs.** The kcov
   `coverage` job and the Go coverage floor are skipped on `pull_request` and
   run on `merge_group` and pushes to main; the floor still blocks the merge

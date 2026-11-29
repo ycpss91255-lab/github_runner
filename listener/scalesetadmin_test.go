@@ -29,6 +29,7 @@ type stubAdmin struct {
 	// test can assert an idempotent path issued NO mutation at all.
 	created []scaleset.RunnerScaleSet
 	deleted []int
+	updated []int
 
 	getErr    error
 	groupErr  error
@@ -100,6 +101,18 @@ func (s *stubAdmin) CreateRunnerScaleSet(_ context.Context, set *scaleset.Runner
 	s.nextID++
 	s.sets = append(s.sets, &made)
 	return &made, nil
+}
+
+func (s *stubAdmin) UpdateRunnerScaleSet(_ context.Context, id int, set *scaleset.RunnerScaleSet) (*scaleset.RunnerScaleSet, error) {
+	for _, live := range s.sets {
+		if live.ID == id {
+			s.updated = append(s.updated, id)
+			live.Labels = set.Labels
+			made := *live
+			return &made, nil
+		}
+	}
+	return nil, errors.New("no such scale set")
 }
 
 func (s *stubAdmin) DeleteRunnerScaleSet(_ context.Context, id int) error {
@@ -726,5 +739,58 @@ func TestDescribeTypeReportsTheRunnerGroup(t *testing.T) {
 	}
 	if got["runner_group"] != "ci-kai" {
 		t.Errorf("runner_group = %q, want ci-kai", got["runner_group"])
+	}
+}
+
+// sync-labels rewrites a live scale set's labels to the configured ones, in the
+// type's own group, so adding a routing label (cpu-cores-*, ADR-0006) does not
+// need a delete and re-create. It reports the labels it replaced.
+func TestSyncScaleSetLabelsUpdatesDrift(t *testing.T) {
+	admin := newStubAdmin()
+	admin.seed(42, 1, "gpu-runners", "self-hosted", "linux")
+
+	res, err := SyncScaleSetLabels(context.Background(), admin, gpuType(), "")
+	if err != nil {
+		t.Fatalf("SyncScaleSetLabels: %v", err)
+	}
+	if len(admin.updated) != 1 || admin.updated[0] != 42 {
+		t.Fatalf("updated = %v, want [42]", admin.updated)
+	}
+	if want := gpuType().Labels; !sameLabels(res.Labels, want) {
+		t.Errorf("Labels = %v, want %v", res.Labels, want)
+	}
+	if len(res.LiveLabels) != 2 || res.LiveLabels[1] != "linux" {
+		t.Errorf("LiveLabels = %v, want the replaced [self-hosted linux]", res.LiveLabels)
+	}
+	if len(admin.created) != 0 || len(admin.deleted) != 0 {
+		t.Error("a label sync must not create or delete a scale set")
+	}
+}
+
+// Labels already matching the config issue no update at all.
+func TestSyncScaleSetLabelsNoOpWhenCurrent(t *testing.T) {
+	admin := newStubAdmin()
+	admin.seed(42, 1, "gpu-runners", gpuType().Labels...)
+
+	res, err := SyncScaleSetLabels(context.Background(), admin, gpuType(), "")
+	if err != nil {
+		t.Fatalf("SyncScaleSetLabels: %v", err)
+	}
+	if len(admin.updated) != 0 {
+		t.Errorf("updated = %v, want no update", admin.updated)
+	}
+	if !res.LabelsMatch {
+		t.Error("current labels should report LabelsMatch")
+	}
+}
+
+// A missing scale set is an error: sync never creates one.
+func TestSyncScaleSetLabelsMissingSetErrors(t *testing.T) {
+	admin := newStubAdmin()
+	if _, err := SyncScaleSetLabels(context.Background(), admin, gpuType(), ""); err == nil {
+		t.Fatal("syncing a scale set that does not exist must error")
+	}
+	if len(admin.created) != 0 {
+		t.Error("sync must not create a scale set")
 	}
 }
