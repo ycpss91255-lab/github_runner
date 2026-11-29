@@ -32,13 +32,12 @@ the GPU it chose.**
   `reserve` defaults to 20 and is upward-only with a floor of 20, stricter
   than the cpu default and floor of 10. `mode: auto` stays valid.
 - **Label.** `vram-gb-<N>` (1, 2, 4 ... 64, 128) or `vram-gb-all`, matched
-  case-insensitively; several take the largest. **No label holds the whole
-  GPU**, unlike `cpu-cores-*` where no label costs 1, so an undeclared gpu job
-  keeps today's one-job-per-GPU behaviour. An N above a GPU's budget takes
+  case-insensitively. When several labels are set, the largest wins. A job
+  without a VRAM label keeps the whole GPU. An N above a GPU's budget takes
   that whole GPU.
-- **Budget.** Per GPU, `floor(vram_total_gib * (1 - reserve))`, at least 1:
+- **Budget.** Per GPU, `floor(vram_total_gib * (1 - reserve / 100))`:
   25 GiB on an RTX 5090 (32607 MiB) and 12 GiB on an RTX 2000 Ada (16380 MiB)
-  at reserve 20.
+  at reserve 20. A zero budget admits no jobs.
 - **Admission.** The listener picks the lowest-index GPU where the VRAM
   committed to running jobs plus the job's declaration fits the budget AND the
   live free VRAM (`nvidia-smi`) is still at least `reserve`. The live check
@@ -48,22 +47,24 @@ the GPU it chose.**
 - **Charge.** VRAM is charged after the worker slot is acquired and the
   context checked (the #177 ordering), and released when the job exits or on
   any failure path before it starts.
-- **Pinning.** The job is handed only `/dev/nvidia<N>` of the chosen GPU (plus
+- **Pinning.** The job is handed only the chosen GPU’s `/dev/nvidia<minor>` (plus
   the shared control nodes such as `nvidiactl` and `nvidia-uvm`) and
-  `--env NVIDIA_VISIBLE_DEVICES=<N>`. The env is required: the gpu image sets
-  `NVIDIA_VISIBLE_DEVICES=all`, so the nvidia runtime would otherwise expose
-  every GPU whatever `--device` says.
+  `--env NVIDIA_VISIBLE_DEVICES=<index>`. The probe reports both values. The
+  environment override is required because the GPU image defaults to
+  `NVIDIA_VISIBLE_DEVICES=all`.
 - **Fail-safe.** If the probe fails, admission falls back to whole-GPU, one job
   per GPU, over the last good GPU list: only a GPU with nothing committed takes
   a job, charged its whole budget. With no reading ever, one job runs on the
-  host at a time, unpinned.
+  host at a time, unpinned. It retains the host-wide reservation until exit,
+  including if the probe recovers.
 - **Peak VRAM.** `provision-job.sh` samples the chosen GPU's used VRAM while
-  the job runs and writes `gpu_index`, `vram_declared_gb` and
-  `gpu_used_peak_mib` to the job's ledger record (ADR-0002), so repos can
-  choose N from data. The sampler is best-effort and never fails the job.
+  the job runs and writes `gpu_index`, `vram_charged_gb`,
+  `gpu_used_peak_mib` and `vram_peak_scope=whole_gpu` to the job's ledger
+  record (ADR-0002). The sampler leaves the peak empty if no sample succeeds.
+  Unpinned fallback jobs record `vram_peak_scope=unavailable`.
 - **Boundary.** `listener/gpu-probe.sh` only reads
-  `nvidia-smi --query-gpu=index,memory.total,memory.used,memory.free`; Go
-  does the math (ADR-0003). The cpu path (ADR-0006) does not change.
+  GPU index, device minor and memory counters via `nvidia-smi`. Go computes
+  budgets and selects devices (ADR-0003).
 
 ## Alternatives
 
@@ -86,8 +87,8 @@ the GPU it chose.**
   catches drift before the next job starts, not during a running one.
 - Jobs on one GPU share its compute, so each runs slower than alone.
 - Isaac Sim jobs still need `pid: host` (#80), which this does not provide.
-- `gpu_used_peak_mib` is the peak for the whole GPU while the job ran; it is a
-  per-job figure only when the job had the GPU to itself.
+- `gpu_used_peak_mib` is the peak for the whole GPU while the job ran. Even an
+  otherwise idle GPU can have driver or display usage.
 - The vram-gb labels are part of the gpu scale set's routing contract, so
   adding them means recreating each host's gpu set while it is idle
   (ADR-0006).

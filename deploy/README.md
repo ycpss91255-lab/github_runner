@@ -273,29 +273,31 @@ runs-on: [self-hosted, linux, x64, gpu, vram-gb-all]   # the whole GPU
 runs-on: [self-hosted, linux, x64, gpu]                # no label: the whole GPU
 ```
 
-A job declares `vram-gb-<N>` (1, 2, 4 ... 64, 128 or `all`); several labels
-take the largest, and no label holds the whole GPU, so undeclared jobs still
-run one per GPU. Each GPU has a budget of `floor(vram_gib * (1 - reserve))`
+The supported values are 1, 2, 4, 8, 16, 32, 64, 128 and `all`. Labels
+are case-insensitive. When several labels are set, the largest wins. Jobs
+without a VRAM label hold an entire GPU. Each GPU has a budget of `floor(vram_gib * (1 - reserve / 100))`
 GiB (25 on an RTX 5090, 12 on an RTX 2000 Ada, at the default reserve of 20,
 which is also the minimum). The listener starts a job on the lowest-index GPU
 where what is running plus its declaration fits the budget and the live free
 VRAM `nvidia-smi` reports, which also counts work the listener did not start,
 is still at least `reserve`. A value above a GPU's budget takes that whole GPU.
-The job is pinned to that GPU: it is handed only its `/dev/nvidia<N>` node (plus
-the shared control nodes) and `NVIDIA_VISIBLE_DEVICES=<N>`, so list every
-`/dev/nvidia<N>` of the host in the type's `devices`. If `nvidia-smi` fails,
-admission falls back to one whole-GPU job per GPU. The vram-gb labels must be
-on the scale set like the cpu ones, so adding them means recreating the gpu set
-as above (`--type gpu`).
+The job receives `NVIDIA_VISIBLE_DEVICES=<index>` and only its
+`/dev/nvidia<minor>` node plus shared control nodes. List every GPU's device
+node in the type's `devices` and configure the NVIDIA runtime as in the
+sample. If the probe fails, admission falls back to one whole-GPU job per
+previously detected GPU. Before the first successful reading, one unpinned
+job can run at a time, and it retains exclusive access until exit.
+The scale set must advertise the `vram-gb-*` labels. Recreate the gpu set
+while idle as above (`--type gpu`).
 
 Nothing caps a job's real VRAM use (the fleet's GPUs have no MIG, and MPS or
 HAMi limits only CUDA while Isaac/Kit render through Vulkan), shared jobs also
 share the GPU's compute and run slower, and Isaac jobs need `pid: host` (#80).
-To choose N from data, each gpu job's record in the job history ledger
-carries `gpu_index`, `vram_declared_gb` and `gpu_used_peak_mib`. The peak is
-the used VRAM of the whole GPU while the job ran, not of the job alone:
-`nvidia-smi` cannot attribute Vulkan contexts to a process, so read it from a
-run where the job had the GPU to itself.
+The job history ledger records `gpu_index`, `vram_charged_gb` (after
+clamping), `gpu_used_peak_mib` and `vram_peak_scope=whole_gpu` for pinned jobs.
+The peak may include other jobs, display usage, and driver usage. To estimate
+a job's own usage, sample it on an otherwise idle GPU. If sampling fails the
+peak is empty. Unpinned fallback jobs record `vram_peak_scope=unavailable`.
 
 ```sh
 sudo install -m 0644 deploy/runner-types.sample.yaml \
