@@ -118,6 +118,14 @@ sudo systemctl disable --now scaleset-listener-gc.timer   # a redeploy respects 
   registration was deleted on 2026-11-28; its service on the 5090 host is
   disabled and its files are kept (restore log). The 5090 host serves gpu jobs
   only through `scaleset-listener@gpu`.
+- **Old org name in these names is literal, not stale.** The org was renamed
+  from `ycpss91255-docker` to `ycpss91255-lab` on 2026-11-22, but the classic
+  runner's name and its systemd unit keep the name they were created with. On
+  2026-11-29 the 5090 host still has
+  `actions.runner.ycpss91255-docker.C01013328-ycpss91255-docker-org.service`, so
+  the restore commands below use that exact name. Check with
+  `systemctl list-unit-files 'actions.runner.*'` before running them; a
+  re-registration under the new org gets a new name.
 
 ## Restore log
 
