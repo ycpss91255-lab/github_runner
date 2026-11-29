@@ -185,7 +185,7 @@ func runSyncLabels(ctx context.Context, admin listener.ScaleSetAdmin, rt listene
 	if err != nil {
 		return err
 	}
-	if len(res.LiveLabels) == 0 {
+	if res.LiveLabels == nil {
 		fmt.Printf("scale set %q (id=%d) labels already match the config; nothing changed\n", res.Name, res.ID)
 	} else {
 		fmt.Printf("scale set %q (id=%d) labels updated\n  was: %s\n  now: %s\n", res.Name, res.ID,
