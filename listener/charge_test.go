@@ -295,3 +295,34 @@ func TestEnvelopeWithoutStatsRetriesAdmission(t *testing.T) {
 	// drops to the 1 core it really declared.
 	runUntilInFlight(t, l, sess, block, 2, func() {})
 }
+
+// Review round 2: re-attribution must clamp against the pinned card's own
+// budget even when a later successful probe omits that card.
+func TestJobStartedGPUCardMissingFromProbe(t *testing.T) {
+	release := make(chan struct{})
+	probe := &switchGPUProbe{gpus: []GPU{rtx5090(0, 0)}}
+	l := New(&fakeSession{}, &recordingMinter{config: "jit"}, &recordingProvisioner{block: release}, Config{
+		GPUProbe:   probe,
+		Reserve:    20,
+		MaxRunners: 100,
+	})
+	ctx := context.Background()
+	if err := l.reconcile(ctx, &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}, []*scaleset.JobAssigned{assigned(1, "r", "vram-gb-16")}); err != nil {
+		t.Fatal(err)
+	}
+	probe.mu.Lock()
+	probe.gpus = []GPU{rtx5090(1, 0)} // a good probe that no longer lists card 0
+	probe.mu.Unlock()
+	if err := l.reconcile(ctx, &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 2}, nil); err != nil {
+		t.Fatal(err)
+	}
+	l.handleJobStarted(startedMsg("r", "vram-gb-all"))
+	if got := l.vramCommitted(0); got != 25 {
+		t.Errorf("card 0 committed = %d, want 25 (its own budget, not the whole-GPU sentinel)", got)
+	}
+	close(release)
+	l.wg.Wait()
+	if got := l.vramCommitted(0); got != 0 {
+		t.Errorf("card 0 committed after exit = %d, want 0", got)
+	}
+}

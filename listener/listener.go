@@ -290,6 +290,7 @@ type workerCharge struct {
 	size     jobSize
 	gpu      int
 	vramGB   int64
+	totalMiB int64 // the pinned card's total VRAM, kept for re-attribution when a probe omits the card
 }
 
 // New wires a Session + JITConfigMinter + Provisioner + Config into a Listener.
@@ -627,7 +628,7 @@ func (l *Listener) dispatch(ctx context.Context, stats *scaleset.RunnerScaleSetS
 		l.inFlight.Add(1)
 		l.track(req.JobID)
 		l.workMu.Lock()
-		l.workers[req.rawJobID] = &workerCharge{size: charged, gpu: gpu, vramGB: vramGB}
+		l.workers[req.rawJobID] = &workerCharge{size: charged, gpu: gpu, vramGB: vramGB, totalMiB: vramTotalMiB}
 		l.workMu.Unlock()
 		go func(req assignedRequest, hasAssignment bool) {
 			defer l.wg.Done()
@@ -993,10 +994,14 @@ func (l *Listener) reattributeGPU(w *workerCharge, labels []string) {
 	l.vramMu.Lock()
 	defer l.vramMu.Unlock()
 	gb := int64(jobVRAM(labels, int(wholeGPU)))
+	total := w.totalMiB
 	for _, g := range l.lastGPUs {
-		if g.Index == w.gpu {
-			gb = min(gb, int64(vramBudget(g, l.reserve)))
+		if g.Index == w.gpu && total == 0 {
+			total = g.TotalMiB
 		}
+	}
+	if total > 0 {
+		gb = min(gb, int64(vramBudget(GPU{TotalMiB: total}, l.reserve)))
 	}
 	l.committedVRAM[w.gpu] += gb - w.vramGB
 	if l.committedVRAM[w.gpu] <= 0 {
