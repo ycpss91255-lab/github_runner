@@ -253,8 +253,7 @@ type Listener struct {
 	// Reactive live-admission (ADR-0005, #163): when probe is set, each job is
 	// admitted only while every resource keeps reserve headroom free; a job that
 	// does not fit ends the reconcile round and is retried on the next message
-	// (#192). Nil probe =
-	// the fixed/device ceiling path (probe-less).
+	// (#192). Nil probe = the fixed/device ceiling path (probe-less).
 	probe   HostProbe
 	reserve float64 // fraction in [0,1]; the per-resource headroom kept free
 
