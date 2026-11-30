@@ -231,8 +231,8 @@ func admits(h HostResources, committed, cost jobSize, reserve float64) bool {
 
 // admitCount returns how many ADDITIONAL default-size jobs fit now, clamped to
 // ceiling. A job's declared size is only known once GitHub assigns it, so the
-// capacity advertised ahead of that assumes defaultJob; a larger job waits in
-// admitOne until it fits.
+// capacity advertised ahead of that assumes defaultJob; a larger job is not
+// admitted that round and is retried on the next message.
 func admitCount(h HostResources, committed jobSize, reserve float64, ceiling int) int {
 	cost := clampSize(h, defaultJob, reserve)
 	n := 0

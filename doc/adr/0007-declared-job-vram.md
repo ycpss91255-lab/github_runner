@@ -42,8 +42,11 @@ the GPU it chose.**
   committed to running jobs plus the job's declaration fits the budget AND the
   live free VRAM (`nvidia-smi`) is still at least `reserve`. The live check
   counts processes the listener did not start. One GPU hosts several jobs
-  while their declarations fit. While no GPU fits, admission waits the settle
-  window and re-probes (ADR-0005).
+  while their declarations fit. While no GPU fits, the round ends after one probe and the next
+  message re-probes (ADR-0005, #192). A runner is placed and charged by the
+  largest VRAM declared among the known not-yet-started assignments, and
+  `JobStarted` adjusts the charge to the started job's declaration on the same
+  card.
 - **Charge.** VRAM is charged after the worker slot is acquired and the
   context checked (the #177 ordering), and released when the job exits or on
   any failure path before it starts.

@@ -249,8 +249,8 @@ Pin the builder images by digest in production via `RUNNER_KANIKO_IMAGE` /
 - **Reactive live-admission (ADR-0005, #163):** by default the listener admits
   each job only while every resource (CPU, memory) keeps a reserve headroom free
   (default 10%, the one operator knob, upward-only). Local capacity snapshots
-  record admission headroom. A batch that would breach the reserve parks and
-  re-probes.
+  record admission headroom. A runner that would breach the reserve is not admitted that
+  round; the next message re-probes (#192).
   The host reading is `host-probe.sh` (`HOST_PROBE_CMD`).
 - **GPU VRAM admission (ADR-0007, #180):** `mode: vram` gates dispatch on
   declared per-GPU VRAM and live reserve. Capacity snapshots estimate how

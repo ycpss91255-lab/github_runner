@@ -44,12 +44,12 @@ charges that declaration against a per-host core budget.**
   label means recreating each host's set while it is idle.
 - **Capacity.** The capacity advertised before GitHub assigns a job assumes the
   default cost of 1, because a job's labels are known only once it is assigned.
-  A larger job then waits in `admitOne` on the host it was assigned to. The
+  A larger job is not admitted on that round and is retried on the next message (#192). The
   default size is clamped to the host budgets like any other, so a host whose
   RAM budget is under 4 GB still advertises one slot (#177).
 
 Everything else in ADR-0005 stands: `reserve` is the only host knob, the
-settle window, the internal safety ceiling, fail-safe probing, and Go deciding
+internal safety ceiling, fail-safe probing, and Go deciding
 while bash reads `/proc`.
 
 ## Alternatives
@@ -72,8 +72,14 @@ while bash reads `/proc`.
   the loadavg check, so the host degrades rather than collapses.
 - A runner is minted for one assignment but GitHub may give it a different
   queued job. Committed cores therefore match in total, not job by job.
-- Head-of-line: within one batch a large job that does not fit parks the
-  smaller jobs behind it until it starts.
+- Head-of-line: within one batch a large job that does not fit ends the round;
+  later messages re-probe, so smaller jobs behind it start once it fits or the
+  budget frees (#192).
+- A runner is minted before its job is known, so it is charged the largest
+  declared size among the known not-yet-started assignments (the default job
+  when none). `JobStarted` names the runner and the job it took; the charge
+  becomes that job's declared size, clamped to the budget. A `JobStarted` for a
+  runner the listener does not hold is logged and ignored.
 - The label set on every cpu scale set is part of the routing contract. A new
   `cpu-cores-<N>` value needs adding to `runner-types.yaml` and each host's
   scale set recreated before workflows use it.
