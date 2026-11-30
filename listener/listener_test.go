@@ -1430,7 +1430,7 @@ func TestListenReturnsMintErrorAfterDispatchingEarlierAssignment(t *testing.T) {
 func TestRunKeepsPollingWhenAdmissionFull(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	acquired := make(chan struct{}, 1)
+	polledAfter3 := make(chan struct{}, 1)
 	sess := &fakeSession{
 		messages: []*scaleset.RunnerScaleSetMessage{
 			msgWithAssigned(1, 1, assigned(1, "a")),
@@ -1443,20 +1443,22 @@ func TestRunKeepsPollingWhenAdmissionFull(t *testing.T) {
 				},
 			},
 		},
-		onAcquire: func(context.Context) error {
-			select {
-			case acquired <- struct{}{}:
-			default:
+		// The poll after message 3 runs only once its acquire and dispatch are done.
+		beforePoll: func(last int) {
+			if last == 3 {
+				select {
+				case polledAfter3 <- struct{}{}:
+				default:
+				}
 			}
-			return nil
 		},
-		beforePoll: func(int) {},
 	}
 	// Idle runner "a" stays inside Provision and keeps its charge.
 	block := make(chan struct{})
 	prov := &recordingProvisioner{block: block}
-	// 2-core host, 10% reserve: budget 1.8 cores, so one 1-core runner fills it.
-	l := New(sess, &recordingMinter{config: "jit"}, prov, Config{
+	mnt := &recordingMinter{config: "jit"}
+	// 2-core host, 10% reserve: budget 1 core, so one 1-core runner fills it.
+	l := New(sess, mnt, prov, Config{
 		Image:      "img",
 		HostProbe:  stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 2, MemGB: 64}},
 		Reserve:    10,
@@ -1466,9 +1468,18 @@ func TestRunKeepsPollingWhenAdmissionFull(t *testing.T) {
 	go func() { _ = l.Listen(ctx); close(done) }()
 
 	select {
-	case <-acquired:
+	case <-polledAfter3:
 	case <-time.After(2 * time.Second):
-		t.Fatal("message loop stalled: AcquireJobs for the third message never ran while admission was full")
+		t.Fatal("message loop stalled: it never polled again after the third message while admission was full")
+	}
+	if got := sess.acquiredReqIDs; len(got) != 1 || len(got[0]) != 1 || got[0][0] != 77 {
+		t.Errorf("acquired %v, want [[77]]", got)
+	}
+	if got := jobsOfRunners(mnt.gotNames); !slices.Equal(got, []string{"a"}) {
+		t.Errorf("minted runners for %q, want only [a]: b must be denied while a holds the budget", got)
+	}
+	if got := l.committedSize().cores; got != 1 {
+		t.Errorf("committed cores = %d, want 1 held by runner a", got)
 	}
 	// Release the blocked Provision before waiting: Listen's shutdown waits
 	// for workers and Provision ignores ctx.

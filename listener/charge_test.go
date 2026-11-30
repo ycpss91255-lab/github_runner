@@ -29,8 +29,16 @@ func cpuListener() (*Listener, func()) {
 }
 
 func startedMsg(runner string, labels ...string) []*scaleset.JobStarted {
+	return startedAs(runner, jobOfRunner(runner), labels...)
+}
+
+// startedAs reports that runner took the job jobID, which need not be the
+// assignment the runner was minted for: GitHub may hand any queued job of the
+// scale set to any of its runners, so only the JIT runner name identifies the
+// charge to re-attribute.
+func startedAs(runner, jobID string, labels ...string) []*scaleset.JobStarted {
 	js := &scaleset.JobStarted{RunnerName: runner}
-	js.JobID = jobOfRunner(runner)
+	js.JobID = jobID
 	js.RequestLabels = labels
 	return []*scaleset.JobStarted{js}
 }
@@ -85,7 +93,8 @@ func TestJobStartedReattributesCharge(t *testing.T) {
 	if err := l.reconcile(context.Background(), &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}, jobs); err != nil {
 		t.Fatal(err)
 	}
-	l.handleJobStarted(startedMsg("big-r1", "cpu-cores-1"))
+	// Runner big-r1 was minted for "big" but took "small".
+	l.handleJobStarted(startedAs("big-r1", "small", "cpu-cores-1"))
 	if got := l.committedSize(); got.cores != 1 || got.gb != 4 {
 		t.Errorf("committed after JobStarted = %+v, want 1 core 4 GiB", got)
 	}
@@ -102,8 +111,9 @@ func TestJobStartedUnknownRunnerIgnored(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
+	prev := log.Writer()
 	log.SetOutput(&buf)
-	defer log.SetOutput(log.Writer())
+	defer log.SetOutput(prev)
 	l.handleJobStarted(startedMsg("ghost-runner", "cpu-cores-1"))
 	if got := l.committedSize(); got.cores != 4 {
 		t.Errorf("committed cores = %d, want 4 unchanged", got.cores)
@@ -114,38 +124,52 @@ func TestJobStartedUnknownRunnerIgnored(t *testing.T) {
 }
 
 // With the budget freed, the next round dispatches the runner that was denied.
+// The first runner really holds the budget and gives it up through its own
+// exit, not through a ledger edit.
 func TestReconcileDispatchesAfterRelease(t *testing.T) {
-	prov := &recordingProvisioner{}
+	release := make(chan struct{})
 	mnt := &recordingMinter{config: "jit"}
-	l := New(&fakeSession{}, mnt, prov, Config{
+	l := New(&fakeSession{}, mnt, &recordingProvisioner{block: release}, Config{
 		Image:      "img",
 		HostProbe:  stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 2, MemGB: 64}},
 		Reserve:    10,
 		MaxRunners: 100,
 	})
-	idle := holdCharge(l, "idle", ledgerWorker{size: jobSize{cores: 1, gb: 4}, gpu: -1}) // an idle runner holds the whole 1-core budget
-	stats := &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}
-	if err := l.reconcile(context.Background(), stats, nil); err != nil {
+	ctx := context.Background()
+	// 2-core host at reserve 10: budget 1 core, which the first runner fills.
+	if err := l.reconcile(ctx, &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(mnt.gotNames) != 0 {
-		t.Fatalf("minted %d runners while the budget was full", len(mnt.gotNames))
+	if len(mnt.gotNames) != 1 || l.committedSize().cores != 1 {
+		t.Fatalf("first round minted %d runners holding %d cores, want 1 runner holding 1", len(mnt.gotNames), l.committedSize().cores)
 	}
-	l.ledger.exit("idle", idle)
-	if err := l.reconcile(context.Background(), stats, nil); err != nil {
+	stats := &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 2}
+	if err := l.reconcile(ctx, stats, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(mnt.gotNames) != 1 {
+		t.Fatalf("minted %d runners while the budget was full, want 1", len(mnt.gotNames))
+	}
+	close(release)
+	l.wg.Wait()
+	if got := l.committedSize(); got != (jobSize{}) {
+		t.Fatalf("committed after the first runner exited = %+v, want 0", got)
+	}
+	if err := l.reconcile(ctx, &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}, nil); err != nil {
 		t.Fatal(err)
 	}
 	l.wg.Wait()
-	if len(mnt.gotNames) != 1 {
-		t.Errorf("minted %d runners after release, want 1", len(mnt.gotNames))
+	if len(mnt.gotNames) != 2 {
+		t.Errorf("minted %d runners after release, want 2", len(mnt.gotNames))
 	}
 }
 
-// No GPU has room: the message loop still reaches AcquireJobs.
+// No GPU has room: the message loop still reaches AcquireJobs, and no runner is
+// minted onto the full card.
 func TestRunKeepsPollingWhenNoGPUFits(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	acquired := make(chan struct{}, 1)
+	polledAfter2 := make(chan struct{}, 1)
 	sess := &fakeSession{
 		messages: []*scaleset.RunnerScaleSetMessage{
 			msgWithAssigned(1, 1, assigned(1, "a", "vram-gb-16")),
@@ -155,15 +179,18 @@ func TestRunKeepsPollingWhenNoGPUFits(t *testing.T) {
 				JobAvailableMessages: []*scaleset.JobAvailable{{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 77}}},
 			},
 		},
-		onAcquire: func(context.Context) error {
-			select {
-			case acquired <- struct{}{}:
-			default:
+		// The poll after message 2 runs only once its acquire and dispatch are done.
+		beforePoll: func(last int) {
+			if last == 2 {
+				select {
+				case polledAfter2 <- struct{}{}:
+				default:
+				}
 			}
-			return nil
 		},
 	}
-	l := New(sess, &recordingMinter{config: "jit"}, &recordingProvisioner{}, Config{
+	mnt := &recordingMinter{config: "jit"}
+	l := New(sess, mnt, &recordingProvisioner{}, Config{
 		Image:      "img-gpu",
 		GPUProbe:   stubGPUProbe{gpus: []GPU{rtx5090(0, 30000)}},
 		Reserve:    20,
@@ -172,9 +199,18 @@ func TestRunKeepsPollingWhenNoGPUFits(t *testing.T) {
 	done := make(chan struct{})
 	go func() { _ = l.Listen(ctx); close(done) }()
 	select {
-	case <-acquired:
+	case <-polledAfter2:
 	case <-time.After(2 * time.Second):
-		t.Fatal("message loop stalled: AcquireJobs never ran while no GPU fit")
+		t.Fatal("message loop stalled: it never polled again after the second message while no GPU fit")
+	}
+	if got := sess.acquiredReqIDs; len(got) != 1 || len(got[0]) != 1 || got[0][0] != 77 {
+		t.Errorf("acquired %v, want [[77]]", got)
+	}
+	if len(mnt.gotNames) != 0 {
+		t.Errorf("minted %v onto a card with no room", mnt.gotNames)
+	}
+	if got := l.vramCommitted(0); got != 0 {
+		t.Errorf("card 0 committed = %d, want 0", got)
 	}
 	cancel()
 	<-done
@@ -204,9 +240,14 @@ func TestGPUMaxVRAMChargeAndJobStarted(t *testing.T) {
 	if a, b := l.vramCommitted(0), l.vramCommitted(1); a != 16 || b != 16 {
 		t.Fatalf("committed (card 0, card 1) = (%d, %d), want (16, 16)", a, b)
 	}
-	l.handleJobStarted(startedMsg("second-r2", "vram-gb-8"))
+	// Runner second-r2 took a job other than the one it was minted for.
+	l.handleJobStarted(startedAs("second-r2", "other", "vram-gb-8"))
 	if a, b := l.vramCommitted(0), l.vramCommitted(1); a != 16 || b != 8 {
 		t.Errorf("after JobStarted committed (card 0, card 1) = (%d, %d), want (16, 8)", a, b)
+	}
+	l.handleJobStarted(startedAs("ghost-runner", "ghost", "vram-gb-1"))
+	if a, b := l.vramCommitted(0), l.vramCommitted(1); a != 16 || b != 8 {
+		t.Errorf("after a JobStarted for an unknown runner committed (card 0, card 1) = (%d, %d), want (16, 8) unchanged", a, b)
 	}
 	close(release)
 	l.wg.Wait()
@@ -324,6 +365,42 @@ func TestJobStartedGPUCardMissingFromProbe(t *testing.T) {
 	l.wg.Wait()
 	if got := l.vramCommitted(0); got != 0 {
 		t.Errorf("card 0 committed after exit = %d, want 0", got)
+	}
+}
+
+// A JobStarted for a runner the listener does not hold leaves every charge
+// unchanged, but its job has started somewhere, so it is no longer a known
+// assignment and stops sizing the next runner.
+func TestListenUnknownJobStartedRetiresJobOnly(t *testing.T) {
+	block := make(chan struct{})
+	sess := &fakeSession{messages: []*scaleset.RunnerScaleSetMessage{
+		msgWithAssigned(1, 1, assigned(1, "big", "cpu-cores-4"), assigned(2, "mid", "cpu-cores-2")),
+		{
+			MessageID:          2,
+			Statistics:         &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 2},
+			JobStartedMessages: startedAs("ghost-runner", "big", "cpu-cores-4"),
+		},
+	}}
+	l := New(sess, &recordingMinter{config: "jit"}, &recordingProvisioner{block: block}, Config{
+		Image:      "img",
+		HostProbe:  stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64}},
+		Reserve:    10,
+		MaxRunners: 100,
+	})
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(prev)
+	// The first runner holds 4 of 7 cores. With "big" retired the second is
+	// charged "mid"'s 2 cores and fits; were "big" still known it would be
+	// charged 4 and denied.
+	runUntilInFlight(t, l, sess, block, 2, func() {
+		if got := l.committedSize(); got.cores != 6 || got.gb != 24 {
+			t.Errorf("committed = %+v, want 6 cores 24 GiB (4 unchanged + 2 for the next runner)", got)
+		}
+	})
+	if !strings.Contains(buf.String(), "ghost-runner") {
+		t.Errorf("log %q does not name the unknown runner", buf.String())
 	}
 }
 

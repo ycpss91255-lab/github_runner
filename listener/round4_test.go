@@ -2,8 +2,8 @@ package listener
 
 import (
 	"context"
-	"sync"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,14 +25,22 @@ func (p *gatedProvisioner) Provision(_ context.Context, _ ProvisionRequest) erro
 
 // swapProbe is a host probe whose reading a test can replace between calls.
 type swapProbe struct {
-	mu  sync.Mutex
-	res HostResources
+	mu    sync.Mutex
+	res   HostResources
+	calls int
 }
 
 func (s *swapProbe) Probe(context.Context) (HostResources, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.calls++
 	return s.res, nil
+}
+
+func (s *swapProbe) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
 }
 
 func (s *swapProbe) set(r HostResources) {
@@ -99,10 +107,14 @@ func TestDelayedJobStartedDoesNotResizeReplacement(t *testing.T) {
 // have replaced in between.
 func TestChargeIsTheAdmittedSize(t *testing.T) {
 	probe := &swapProbe{res: hostOf(8)} // budget 7 cores at reserve 10
-	l := New(&fakeSession{}, &recordingMinter{config: "jit"}, &gatedProvisioner{gates: []chan struct{}{make(chan struct{})}}, Config{
+	gate := make(chan struct{})
+	l := New(&fakeSession{}, &recordingMinter{config: "jit"}, &gatedProvisioner{gates: []chan struct{}{gate}}, Config{
 		Image: "img", HostProbe: probe, Reserve: 10, MaxRunners: 4,
 	})
-	for range cap(l.sem) { // no worker slot is free, so dispatch waits after admission
+	// Fill every worker slot so dispatch, once admitted, waits for one. The
+	// slots are taken directly, with nothing in flight, only to hold dispatch
+	// between admission and charging.
+	for range cap(l.sem) {
 		l.sem <- struct{}{}
 	}
 	done := make(chan error, 1)
@@ -110,16 +122,18 @@ func TestChargeIsTheAdmittedSize(t *testing.T) {
 		done <- l.reconcile(context.Background(), &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
 			[]*scaleset.JobAssigned{assigned(1, "job", "cpu-cores-all")})
 	}()
-	time.Sleep(200 * time.Millisecond)   // admission has passed on the 8-core reading
-	probe.set(hostOf(4))                 // budget 3 cores
-	l.reactiveCapacity(context.Background()) // the reporter replaces the snapshot
-	<-l.sem                              // a slot frees: dispatch charges now
+	waitFor(t, "admission probe", func() bool { return probe.callCount() >= 1 }) // admission read the 8-core host
+	probe.set(hostOf(4))                                                         // budget 3 cores
+	l.reactiveCapacity(context.Background())                                     // the reporter replaces the snapshot
+	<-l.sem                                                                      // a slot frees: dispatch charges now
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 	if got := l.committedSize().cores; got != 7 {
 		t.Errorf("charged %d cores, want the 7 that passed admission", got)
 	}
+	close(gate)
+	l.wg.Wait()
 }
 
 func init() { runnerNameStamp = func() string { return "r" } }

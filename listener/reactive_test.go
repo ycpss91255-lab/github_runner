@@ -13,7 +13,8 @@ import (
 )
 
 // countingProbe returns an over-the-line reading for its first overUntil calls,
-// then a healthy one, so a test can prove admission re-probes after settling.
+// then a healthy one, so a test can prove a denied dispatch is admitted on a
+// later round, which probes again.
 type countingProbe struct {
 	mu        sync.Mutex
 	calls     int
