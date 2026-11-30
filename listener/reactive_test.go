@@ -145,13 +145,13 @@ func TestAdmitOneDeniesThenAdmitsOnNextProbe(t *testing.T) {
 	}
 	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
 		Config{HostProbe: p, Reserve: 10, MaxRunners: 100})
-	if l.admitOne(context.Background(), jobSize{1, 4}) {
+	if _, _, ok := l.admitOne(context.Background(), jobSize{1, 4}); ok {
 		t.Fatal("admitOne must deny while over the line")
 	}
 	if p.callCount() != 1 {
 		t.Errorf("probe calls after a denial = %d, want 1", p.callCount())
 	}
-	if !l.admitOne(context.Background(), jobSize{1, 4}) {
+	if _, _, ok := l.admitOne(context.Background(), jobSize{1, 4}); !ok {
 		t.Fatal("admitOne should admit once headroom returns")
 	}
 }
@@ -305,7 +305,7 @@ func TestDeclaredCoresPackUpToTheBudget(t *testing.T) {
 		&scaleset.RunnerScaleSetMessage{
 			MessageID:          2,
 			Statistics:         &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 2},
-			JobStartedMessages: startedMsg("four", "cpu", "cpu-cores-4"),
+			JobStartedMessages: startedMsg("four-r1", "cpu", "cpu-cores-4"),
 		},
 		msgWithAssigned(3, 3, assigned(3, "four-more", "cpu", "cpu-cores-4")),
 	)
@@ -411,8 +411,8 @@ func TestVRAMJobsShareOneGPU(t *testing.T) {
 			assigned(2, "eight-b", "gpu", "vram-gb-8"),
 			assigned(3, "sixteen", "gpu", "vram-gb-16"),
 		),
-		&scaleset.RunnerScaleSetMessage{MessageID: 2, Statistics: stats, JobStartedMessages: startedMsg("eight-a", "gpu", "vram-gb-8")},
-		&scaleset.RunnerScaleSetMessage{MessageID: 3, Statistics: stats, JobStartedMessages: startedMsg("eight-b", "gpu", "vram-gb-8")},
+		&scaleset.RunnerScaleSetMessage{MessageID: 2, Statistics: stats, JobStartedMessages: startedMsg("eight-a-r1", "gpu", "vram-gb-8")},
+		&scaleset.RunnerScaleSetMessage{MessageID: 3, Statistics: stats, JobStartedMessages: startedMsg("eight-b-r2", "gpu", "vram-gb-8")},
 	)
 	defer stop()
 	// Runners are charged the largest known declaration (16, #192) and the

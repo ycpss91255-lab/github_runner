@@ -215,6 +215,11 @@ func clampSize(h HostResources, size jobSize, reserve float64) jobSize {
 	}
 }
 
+// budgetOf is the host's whole budget in the unit jobs declare.
+func budgetOf(h HostResources, reserve float64) jobSize {
+	return jobSize{cores: int64(coreBudget(h, reserve)), gb: int64(memBudget(h, reserve))}
+}
+
 // admits reports whether a job of the given size may start beside what is
 // already committed to running jobs. Its cores and GiB must each fit their
 // budget, CPU free from loadavg must still keep the reserve (load the listener

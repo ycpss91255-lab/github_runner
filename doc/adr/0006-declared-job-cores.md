@@ -86,6 +86,10 @@ while bash reads `/proc`.
   assignments; a runner name already held is refused; an exit releases only
   its own record. The result does not depend on the order these events
   arrive in (#192).
+- Each dispatch mints a runner name of its own (the job id plus a per-dispatch
+  suffix), so a `JobStarted` for an earlier runner of a redelivered assignment
+  never names its replacement. A CPU runner is charged the size that passed
+  admission and keeps that probe's budget for the later clamp (#192).
 - The label set on every cpu scale set is part of the routing contract. A new
   `cpu-cores-<N>` value needs adding to `runner-types.yaml` and each host's
   scale set recreated before workflows use it.

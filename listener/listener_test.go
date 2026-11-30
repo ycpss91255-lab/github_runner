@@ -1263,7 +1263,7 @@ func TestListenDeduplicatesInFlightRawJobID(t *testing.T) {
 			if err := l.Listen(context.Background()); !errors.Is(err, stop) {
 				t.Fatalf("Listen returned %v, want %v", err, stop)
 			}
-			if want := []string{jobID, siblingID, jobID}; !slices.Equal(minter.gotNames, want) {
+			if want, got := []string{jobID, siblingID, jobID}, jobsOfRunners(minter.gotNames); !slices.Equal(got, want) {
 				t.Errorf("Mint names = %q, want %q", minter.gotNames, want)
 			}
 			var provisioned []int64
@@ -1397,7 +1397,7 @@ func TestListenReturnsMintErrorAfterDispatchingEarlierAssignment(t *testing.T) {
 	minter := &recordingMinter{
 		config: "jit",
 		onMint: func(_ context.Context, name string) error {
-			if name == "failed" {
+			if jobOfRunner(name) == "failed" {
 				return mintErr
 			}
 			return nil
@@ -1409,7 +1409,7 @@ func TestListenReturnsMintErrorAfterDispatchingEarlierAssignment(t *testing.T) {
 	if err := l.Listen(context.Background()); !errors.Is(err, mintErr) {
 		t.Errorf("Listen returned %v, want %v", err, mintErr)
 	}
-	if got := minter.gotNames; !slices.Equal(got, []string{"first", "failed"}) {
+	if got := jobsOfRunners(minter.gotNames); !slices.Equal(got, []string{"first", "failed"}) {
 		t.Errorf("Mint names = %q, want [first failed]", got)
 	}
 	if len(prov.jobs) != 1 || prov.jobs[0].RequestID != 41 {

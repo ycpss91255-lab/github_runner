@@ -244,7 +244,12 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   runner name already held is refused, an exit releases only its own record,
   and a runner now gives up its charge before its assignment key can be
   reused. A GPU re-attribution clamps to the budget stored for the pinned
-  card even when a later probe omits it.
+  card even when a later probe omits it. Every dispatch mints a runner name
+  of its own (the job id plus a per-dispatch suffix), so a delayed or
+  replayed `JobStarted` of an earlier runner cannot resize a replacement, and
+  a CPU runner is charged the size that passed admission, with the host
+  budget of that same probe kept for the later re-attribution, instead of a
+  later read of a probe snapshot the capacity reporter may have replaced.
 - **Orphan reaping works again** (#186): since #168 the listener unit set
   `HOME` to the runner home itself, so the SEC-3 guard (RUNNER_HOME must not
   equal HOME) refused every orphan sweep and stranded containers and `jit-*`

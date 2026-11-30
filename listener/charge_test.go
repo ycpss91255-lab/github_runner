@@ -30,7 +30,7 @@ func cpuListener() (*Listener, func()) {
 
 func startedMsg(runner string, labels ...string) []*scaleset.JobStarted {
 	js := &scaleset.JobStarted{RunnerName: runner}
-	js.JobID = runner
+	js.JobID = jobOfRunner(runner)
 	js.RequestLabels = labels
 	return []*scaleset.JobStarted{js}
 }
@@ -85,7 +85,7 @@ func TestJobStartedReattributesCharge(t *testing.T) {
 	if err := l.reconcile(context.Background(), &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}, jobs); err != nil {
 		t.Fatal(err)
 	}
-	l.handleJobStarted(startedMsg("big", "cpu-cores-1"))
+	l.handleJobStarted(startedMsg("big-r1", "cpu-cores-1"))
 	if got := l.committedSize(); got.cores != 1 || got.gb != 4 {
 		t.Errorf("committed after JobStarted = %+v, want 1 core 4 GiB", got)
 	}
@@ -204,7 +204,7 @@ func TestGPUMaxVRAMChargeAndJobStarted(t *testing.T) {
 	if a, b := l.vramCommitted(0), l.vramCommitted(1); a != 16 || b != 16 {
 		t.Fatalf("committed (card 0, card 1) = (%d, %d), want (16, 16)", a, b)
 	}
-	l.handleJobStarted(startedMsg("second", "vram-gb-8"))
+	l.handleJobStarted(startedMsg("second-r2", "vram-gb-8"))
 	if a, b := l.vramCommitted(0), l.vramCommitted(1); a != 16 || b != 8 {
 		t.Errorf("after JobStarted committed (card 0, card 1) = (%d, %d), want (16, 8)", a, b)
 	}
@@ -277,7 +277,7 @@ func TestEnvelopeAssignedThenStartedNotKnown(t *testing.T) {
 // frees budget) must still retry admission against the last statistics.
 func TestEnvelopeWithoutStatsRetriesAdmission(t *testing.T) {
 	block := make(chan struct{})
-	started := &scaleset.JobStarted{RunnerName: "a"}
+	started := &scaleset.JobStarted{RunnerName: "a-r1"}
 	started.JobID = "a"
 	started.RequestLabels = []string{"cpu-cores-1"}
 	sess := &fakeSession{messages: []*scaleset.RunnerScaleSetMessage{
@@ -316,7 +316,7 @@ func TestJobStartedGPUCardMissingFromProbe(t *testing.T) {
 	if err := l.reconcile(ctx, &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 2}, nil); err != nil {
 		t.Fatal(err)
 	}
-	l.handleJobStarted(startedMsg("r", "vram-gb-all"))
+	l.handleJobStarted(startedMsg("r-r1", "vram-gb-all"))
 	if got := l.vramCommitted(0); got != 25 {
 		t.Errorf("card 0 committed = %d, want 25 (its own budget, not the whole-GPU sentinel)", got)
 	}

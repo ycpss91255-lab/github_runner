@@ -7,6 +7,7 @@
 package listener
 
 import (
+	"fmt"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -115,6 +116,10 @@ type ProvisionRequest struct {
 type Provisioner interface {
 	Provision(ctx context.Context, req ProvisionRequest) error
 }
+
+// runnerNameStamp makes the JIT runner names of one listener start differ from
+// those of another; a test replaces it to get predictable names.
+var runnerNameStamp = func() string { return uuid.NewString()[:8] }
 
 // JITConfigMinter mints the single-use, server-side JIT config a given runner
 // consumes once (`run.sh --jitconfig <encoded>`) and then de-registers. The
@@ -243,10 +248,14 @@ type Listener struct {
 	wg       sync.WaitGroup
 	inFlight atomic.Int64 // jobs currently being provisioned (locally derived capacity, #102)
 	// ledger owns every runner's charge from dispatch to exit (ADR-0006,
-	// #192). last holds the latest probe, used to clamp a declared size
-	// (cpu-cores-all, ram-gb-all, or a value above the host) to the budgets.
+	// #192). last holds the latest admission probe, used only when a later
+	// admission probe fails, to clamp a declared size to the budgets.
 	ledger *ledger
 	last   atomic.Pointer[HostResources]
+	// nameStamp and runnerSeq make every dispatch's JIT runner name unique: the
+	// stamp differs per listener start, the sequence per dispatch (#192).
+	nameStamp string
+	runnerSeq atomic.Uint64
 
 	// Reactive live-admission (ADR-0005, #163): when probe is set, each job is
 	// admitted only while every resource keeps reserve headroom free; a job that
@@ -300,6 +309,7 @@ func New(session Session, minter JITConfigMinter, prov Provisioner, cfg Config) 
 		probe:         cfg.HostProbe,
 		gpuProbe:      cfg.GPUProbe,
 		ledger:        newLedger(),
+		nameStamp:     runnerNameStamp(),
 		reserve:       reserve,
 		tracked:       make(map[string]int),
 		assigned:      make(map[string]struct{}),
@@ -440,6 +450,10 @@ func (l *Listener) acquire(ctx context.Context, jobs []*scaleset.JobAvailable) e
 type assignedRequest struct {
 	ProvisionRequest
 	rawJobID string
+	// runnerName is the JIT runner name minted for this dispatch: the raw job
+	// id plus a suffix of its own, so a message for an earlier runner of the
+	// same assignment never names this one (#192).
+	runnerName string
 }
 
 func (l *Listener) reserveAssignment(rawJobID string) bool {
@@ -505,8 +519,13 @@ func (l *Listener) dispatch(ctx context.Context, stats *scaleset.RunnerScaleSetS
 		// have started, the default when there is none (ADR-0006, #192).
 		// JobStarted corrects the charge once the real job is known.
 		cost, labelSets := l.ledger.knownDeclared()
-		if l.gpuProbe == nil && l.probe != nil && !l.admitOne(ctx, cost) {
-			return nil
+		var charged, budget jobSize
+		if l.gpuProbe == nil && l.probe != nil {
+			var admitted bool
+			charged, budget, admitted = l.admitOne(ctx, cost)
+			if !admitted {
+				return nil
+			}
 		}
 		// Acquire a worker slot (back-pressure when the pool is full). Honour
 		// cancellation so shutdown does not block forever waiting for a slot.
@@ -542,11 +561,10 @@ func (l *Listener) dispatch(ctx context.Context, stats *scaleset.RunnerScaleSetS
 		// runner name it already holds: a redelivered assignment is dropped
 		// here, uncharged, and admitted on a later round once the old runner
 		// has exited (#192).
-		var charged jobSize
-		if l.gpuProbe == nil && l.probe != nil {
-			charged = l.clampCharge(cost)
-		}
-		token, held := l.ledger.dispatch(job.JobID, ledgerWorker{size: charged, gpu: gpu, vramGB: vramGB, totalMiB: vramTotalMiB})
+		// The charge is the size admitOne admitted, with the budget of the same
+		// probe, never a later read of a snapshot another probe replaced.
+		runnerName := fmt.Sprintf("%s-%s%d", job.JobID, l.nameStamp, l.runnerSeq.Add(1))
+		token, held := l.ledger.dispatch(runnerName, ledgerWorker{size: charged, budget: budget, gpu: gpu, vramGB: vramGB, totalMiB: vramTotalMiB})
 		if !held {
 			log.Printf("dropping assignment for job %q: a runner of that name is already held", job.JobID)
 			<-l.sem
@@ -558,7 +576,8 @@ func (l *Listener) dispatch(ctx context.Context, stats *scaleset.RunnerScaleSetS
 		}
 		jobID := canonicalJobID(job.JobID)
 		req := assignedRequest{
-			rawJobID: job.JobID,
+			rawJobID:   job.JobID,
+			runnerName: runnerName,
 			ProvisionRequest: ProvisionRequest{
 				JobID:        jobID,
 				RequestID:    job.RunnerRequestID,
@@ -578,7 +597,7 @@ func (l *Listener) dispatch(ctx context.Context, stats *scaleset.RunnerScaleSetS
 			workDir, err := socketJobWorkDir(jobID)
 			if err != nil {
 				<-l.sem
-				l.ledger.exit(req.rawJobID, token)
+				l.ledger.exit(req.runnerName, token)
 				if hasAssignment {
 					pending = pending[1:]
 					l.releaseAssignment(req.rawJobID)
@@ -591,11 +610,11 @@ func (l *Listener) dispatch(ctx context.Context, stats *scaleset.RunnerScaleSetS
 		// Once minting starts, finish the bounded request and dispatch on
 		// success even if shutdown begins during the request.
 		requestCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), l.cfg.RequestTimeout)
-		jit, err := l.minter.Mint(requestCtx, job.JobID, job.RequestLabels, req.JobWorkDir)
+		jit, err := l.minter.Mint(requestCtx, runnerName, job.RequestLabels, req.JobWorkDir)
 		cancel()
 		if err != nil {
 			<-l.sem
-			l.ledger.exit(req.rawJobID, token)
+			l.ledger.exit(req.runnerName, token)
 			return err
 		}
 		req.EncodedJITConfig = jit
@@ -614,7 +633,7 @@ func (l *Listener) dispatch(ctx context.Context, stats *scaleset.RunnerScaleSetS
 			if hasAssignment {
 				defer l.releaseAssignment(req.rawJobID)
 			}
-			defer l.ledger.exit(req.rawJobID, token)
+			defer l.ledger.exit(req.runnerName, token)
 			defer l.untrack(req.JobID)
 			// Time the job so the structured per-job record carries its duration
 			// (#131). The container exit status comes from the Provision result:
@@ -866,34 +885,28 @@ func (l *Listener) reactiveCapacity(ctx context.Context) int {
 	if err != nil {
 		return 1
 	}
-	l.last.Store(&h)
 	return admitCount(h, l.committedSize(), l.reserve, l.bound)
 }
 
 // admitOne is the per-job reactive gate (#163, #192): one probe, then it
 // reports whether admitting one more job keeps every resource at/above the
 // reserve. A job that does not fit is not admitted this round; the message loop
-// keeps polling and the next dispatch decision re-probes. It fails safe -- a
-// probe error admits (the semaphore ceiling is the backstop, and stranding
-// acquired work is worse than a brief over-admit).
-func (l *Listener) admitOne(ctx context.Context, cost jobSize) bool {
+// keeps polling and the next dispatch decision re-probes. It returns the size
+// to charge and the host budget, both from the probe that made the decision, so
+// the charge is the admitted size. It fails safe -- a probe error admits (the
+// semaphore ceiling is the backstop, and stranding acquired work is worse than
+// a brief over-admit), clamped to the last admission probe if there was one.
+func (l *Listener) admitOne(ctx context.Context, cost jobSize) (charge, budget jobSize, ok bool) {
 	h, err := l.probe.Probe(ctx)
 	if err != nil {
-		return true
+		if last := l.last.Load(); last != nil {
+			return clampSize(*last, cost, l.reserve), budgetOf(*last, l.reserve), true
+		}
+		return cost, jobSize{}, true
 	}
 	l.last.Store(&h)
-	return admits(h, l.committedSize(), clampSize(h, cost, l.reserve), l.reserve)
-}
-
-// clampCharge is the size a runner is charged for a declared cost, clamped to
-// the latest probe's budgets so a whole-host declaration holds exactly the
-// whole budget. If no probe has succeeded, the declared cost is retained so the
-// job is fully accounted for once probing recovers.
-func (l *Listener) clampCharge(cost jobSize) jobSize {
-	if h := l.last.Load(); h != nil {
-		return clampSize(*h, cost, l.reserve)
-	}
-	return cost
+	charge = clampSize(h, cost, l.reserve)
+	return charge, budgetOf(h, l.reserve), admits(h, l.committedSize(), charge, l.reserve)
 }
 
 // handleJobStarted re-attributes each started job's runner to the size the job
@@ -921,7 +934,10 @@ func (l *Listener) handleJobStarted(started []*scaleset.JobStarted) {
 				}
 				w.vramGB = gb
 			case l.probe != nil:
-				w.size = l.clampCharge(jobSizeOf(labels))
+				w.size = jobSizeOf(labels)
+				if w.budget != (jobSize{}) {
+					w.size = jobSize{cores: min(w.size.cores, w.budget.cores), gb: min(w.size.gb, w.budget.gb)}
+				}
 			}
 			return w
 		})

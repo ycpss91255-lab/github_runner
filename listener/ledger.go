@@ -16,6 +16,7 @@ const retiredCap = 4096
 type ledgerWorker struct {
 	token    uint64
 	size     jobSize
+	budget   jobSize // the host budget of the probe that admitted it; zero when none, kept so a re-attribution clamps to the same snapshot
 	gpu      int   // pinned GPU index, or -1 when not pinned
 	vramGB   int64 // GiB charged on gpu
 	totalMiB int64 // the pinned card's total VRAM, kept so a probe that omits the card cannot change a clamp
