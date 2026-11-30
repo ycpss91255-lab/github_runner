@@ -74,7 +74,7 @@ func TestReactiveCapacityFromHeadroom(t *testing.T) {
 
 // The #163 success criterion: a burst of 8 CPU-heavy shards arriving in one
 // message must never breach the 10% line. On an 8-core host (cpu free 1.0) the
-// budget is 7 cores, so 7 undeclared (one-core) shards run and the 8th parks
+// budget is 7 cores, so 7 undeclared (one-core) shards run and the 8th is not admitted
 // until a slot frees, self-healing when a job finishes. The
 // safety ceiling (MaxRunners) is set high so only the reactive gate binds.
 func TestReactiveBurstNeverBreachesReserve(t *testing.T) {
@@ -92,18 +92,18 @@ func TestReactiveBurstNeverBreachesReserve(t *testing.T) {
 		started: make(chan struct{}, 8),
 		release: make(chan struct{}),
 	}
+	sess.idleGate = probe.release
 	l := New(sess, &recordingMinter{config: "jit"}, probe, Config{
-		Image:        "img",
-		HostProbe:    stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64}},
-		Reserve:      10,
-		SettleWindow: time.Millisecond,
-		MaxRunners:   100,
+		Image:      "img",
+		HostProbe:  stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64}},
+		Reserve:    10,
+		MaxRunners: 100,
 	})
 
 	done := make(chan struct{})
 	go func() { _ = l.Listen(ctx); close(done) }()
 
-	// Exactly 7 may start; the 8th must park (reactive gate, not the semaphore).
+	// Exactly 7 may start; the 8th must not start (reactive gate, not the semaphore).
 	for i := 0; i < 7; i++ {
 		select {
 		case <-probe.started:
@@ -115,7 +115,7 @@ func TestReactiveBurstNeverBreachesReserve(t *testing.T) {
 	case <-probe.started:
 		t.Fatal("an 8th shard started -- the burst breached the 10% reserve line")
 	case <-time.After(150 * time.Millisecond):
-		// good: the 8th is parked, waiting for headroom.
+		// good: the 8th is not admitted, waiting for headroom.
 	}
 	if got := probe.peakLive(); got > 7 {
 		t.Fatalf("peak concurrency %d breached the reserve line (want <= 7)", got)
@@ -126,7 +126,7 @@ func TestReactiveBurstNeverBreachesReserve(t *testing.T) {
 	select {
 	case <-probe.started:
 	case <-time.After(2 * time.Second):
-		t.Fatal("the parked 8th shard never admitted after a slot freed")
+		t.Fatal("the unadmitted 8th shard never admitted after a slot freed")
 	}
 	cancel()
 	<-done
@@ -135,40 +135,24 @@ func TestReactiveBurstNeverBreachesReserve(t *testing.T) {
 	}
 }
 
-// Near/over the line, admission settles and re-probes rather than admitting or
-// giving up: once headroom returns, the parked job admits.
-func TestAdmitOneSettlesThenAdmits(t *testing.T) {
+// Near/over the line, admission probes once and denies without waiting (#192);
+// the next decision re-probes and admits once headroom returns.
+func TestAdmitOneDeniesThenAdmitsOnNextProbe(t *testing.T) {
 	p := &countingProbe{
-		overUntil: 2,
+		overUntil: 1,
 		over:      HostResources{Free: map[Resource]float64{ResourceCPU: 0.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64},
 		ok:        HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64},
 	}
 	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
-		Config{HostProbe: p, Reserve: 10, SettleWindow: time.Millisecond, MaxRunners: 100})
+		Config{HostProbe: p, Reserve: 10, MaxRunners: 100})
+	if l.admitOne(context.Background(), jobSize{1, 4}) {
+		t.Fatal("admitOne must deny while over the line")
+	}
+	if p.callCount() != 1 {
+		t.Errorf("probe calls after a denial = %d, want 1", p.callCount())
+	}
 	if !l.admitOne(context.Background(), jobSize{1, 4}) {
 		t.Fatal("admitOne should admit once headroom returns")
-	}
-	if p.callCount() < 3 {
-		t.Errorf("expected re-probing after settle, calls = %d, want >= 3", p.callCount())
-	}
-}
-
-// A context cancelled while admission is parked over the line unblocks cleanly
-// (returns false) rather than settling forever.
-func TestAdmitOneCtxCancelUnblocks(t *testing.T) {
-	p := &countingProbe{
-		overUntil: 1 << 30, // always over the line
-		over:      HostResources{Free: map[Resource]float64{ResourceCPU: 0.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64},
-	}
-	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
-		Config{HostProbe: p, Reserve: 10, SettleWindow: time.Hour, MaxRunners: 100})
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(10 * time.Millisecond)
-		cancel()
-	}()
-	if l.admitOne(ctx, jobSize{1, 4}) {
-		t.Fatal("admitOne must return false when the context is cancelled while over the line")
 	}
 }
 
@@ -240,12 +224,12 @@ func heldListen(t *testing.T, jobs ...*scaleset.JobAssigned) (*labelProbe, func(
 		cancel:   cancel,
 	}
 	prov := &labelProbe{started: make(chan string, len(jobs)), release: make(chan struct{})}
+	sess.idleGate = prov.release
 	l := New(sess, &recordingMinter{config: "jit"}, prov, Config{
-		Image:        "img",
-		HostProbe:    stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64}},
-		Reserve:      10,
-		SettleWindow: time.Millisecond,
-		MaxRunners:   100,
+		Image:      "img",
+		HostProbe:  stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64}},
+		Reserve:    10,
+		MaxRunners: 100,
 	})
 	done := make(chan struct{})
 	go func() { _ = l.Listen(ctx); close(done) }()
@@ -281,7 +265,7 @@ func (p *labelProbe) next(t *testing.T, within time.Duration) (string, bool) {
 	}
 }
 
-// A cpu-cores-all job takes the whole budget, so a second one parks until the
+// A cpu-cores-all job takes the whole budget, so a second one is not admitted until the
 // first finishes: whole-host bats shards run one at a time on a host.
 func TestCoresAllJobsRunOneAtATime(t *testing.T) {
 	prov, stop := heldListen(t,
@@ -297,7 +281,7 @@ func TestCoresAllJobsRunOneAtATime(t *testing.T) {
 	}
 	prov.releaseAll()
 	if _, ok := prov.next(t, 2*time.Second); !ok {
-		t.Fatal("the parked cpu-cores-all job never started after the first finished")
+		t.Fatal("the blocked cpu-cores-all job never started after the first finished")
 	}
 }
 
@@ -380,14 +364,14 @@ func heldGPUListen(t *testing.T, gpus []GPU, jobs ...*scaleset.JobAssigned) (*gp
 		cancel:   cancel,
 	}
 	prov := &gpuHoldProvisioner{started: make(chan ProvisionRequest, len(jobs)), release: make(chan struct{})}
+	sess.idleGate = prov.release
 	l := New(sess, &recordingMinter{config: "jit"}, prov, Config{
-		Image:        "img-gpu",
-		Devices:      gpuDevicesAll,
-		Runtime:      "nvidia",
-		GPUProbe:     stubGPUProbe{gpus: gpus},
-		Reserve:      20,
-		SettleWindow: time.Millisecond,
-		MaxRunners:   100,
+		Image:      "img-gpu",
+		Devices:    gpuDevicesAll,
+		Runtime:    "nvidia",
+		GPUProbe:   stubGPUProbe{gpus: gpus},
+		Reserve:    20,
+		MaxRunners: 100,
 	})
 	done := make(chan struct{})
 	go func() { _ = l.Listen(ctx); close(done) }()
@@ -443,14 +427,14 @@ func TestPinnedJobRequestCarriesAdmittedCardTotal(t *testing.T) {
 func TestAdmitGPUReturnsAdmittedCardTotal(t *testing.T) {
 	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
 		Config{GPUProbe: stubGPUProbe{gpus: []GPU{rtx5090(0, 30000), rtx2000(1, 0)}},
-			Reserve: 20, SettleWindow: time.Millisecond, MaxRunners: 100})
+			Reserve: 20, MaxRunners: 100})
 	gpu, _, _, total, ok := l.admitGPU(context.Background(), []string{"vram-gb-4"})
 	if !ok || gpu != 1 || total != 16380 {
 		t.Fatalf("admitGPU = (gpu %d, total %d, %v), want (1, 16380, true)", gpu, total, ok)
 	}
 
 	idle := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
-		Config{GPUProbe: stubGPUProbe{err: errors.New("no nvidia-smi")}, Reserve: 20, SettleWindow: time.Millisecond, MaxRunners: 100})
+		Config{GPUProbe: stubGPUProbe{err: errors.New("no nvidia-smi")}, Reserve: 20, MaxRunners: 100})
 	gpu, _, _, total, ok = idle.admitGPU(context.Background(), []string{"vram-gb-1"})
 	if !ok || gpu != -1 || total != 0 {
 		t.Fatalf("unpinned admitGPU = (gpu %d, total %d, %v), want (-1, 0, true)", gpu, total, ok)
@@ -477,7 +461,7 @@ func TestUndeclaredGPUJobsRunOnePerGPU(t *testing.T) {
 	}
 	prov.releaseAll()
 	if _, ok := prov.next(t, 2*time.Second); !ok {
-		t.Fatal("the parked whole-GPU job never started after the first finished")
+		t.Fatal("the blocked whole-GPU job never started after the first finished")
 	}
 }
 
@@ -512,32 +496,21 @@ func TestGPUJobsPinnedToDistinctGPUs(t *testing.T) {
 	}
 }
 
-// A GPU listener re-probes after the settle window while no GPU has room, and
-// admits once one does.
-func TestAdmitGPUSettlesThenAdmits(t *testing.T) {
-	p := &countingGPUProbe{overUntil: 2, over: []GPU{rtx5090(0, 30000)}, ok: []GPU{rtx5090(0, 0)}}
+// A GPU listener probes once per decision while no GPU has room, and admits on
+// the next decision once one does (#192).
+func TestAdmitGPUDeniesThenAdmitsOnNextProbe(t *testing.T) {
+	p := &countingGPUProbe{overUntil: 1, over: []GPU{rtx5090(0, 30000)}, ok: []GPU{rtx5090(0, 0)}}
 	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
-		Config{GPUProbe: p, Reserve: 20, SettleWindow: time.Millisecond, MaxRunners: 100})
+		Config{GPUProbe: p, Reserve: 20, MaxRunners: 100})
+	if _, _, _, _, ok := l.admitGPU(context.Background(), []string{"vram-gb-4"}); ok {
+		t.Fatal("admitGPU must deny while no GPU has room")
+	}
+	if p.callCount() != 1 {
+		t.Errorf("probe calls after a denial = %d, want 1", p.callCount())
+	}
 	gpu, _, gb, _, ok := l.admitGPU(context.Background(), []string{"vram-gb-4"})
 	if !ok || gpu != 0 || gb != 4 {
 		t.Fatalf("admitGPU = (%d, %d, %v), want (0, 4, true) once the GPU frees", gpu, gb, ok)
-	}
-	if p.callCount() < 3 {
-		t.Errorf("expected re-probing after settle, calls = %d, want >= 3", p.callCount())
-	}
-}
-
-// A context cancelled while no GPU has room unblocks admission.
-func TestAdmitGPUCtxCancelUnblocks(t *testing.T) {
-	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
-		Config{GPUProbe: stubGPUProbe{gpus: []GPU{rtx5090(0, 30000)}}, Reserve: 20, SettleWindow: time.Hour, MaxRunners: 100})
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(10 * time.Millisecond)
-		cancel()
-	}()
-	if _, _, _, _, ok := l.admitGPU(ctx, []string{"vram-gb-1"}); ok {
-		t.Fatal("admitGPU must return false when cancelled while no GPU has room")
 	}
 }
 
@@ -657,7 +630,7 @@ func (p cancelOnGPUProbe) Probe(context.Context) ([]GPU, error) {
 func TestGPUAdmissionFailSafeUsesLastKnownGPUs(t *testing.T) {
 	p := &switchGPUProbe{gpus: []GPU{rtx5090(0, 0), rtx5090(1, 0)}}
 	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
-		Config{GPUProbe: p, Reserve: 20, SettleWindow: time.Millisecond, MaxRunners: 100})
+		Config{GPUProbe: p, Reserve: 20, MaxRunners: 100})
 	ctx := context.Background()
 
 	gpu, _, gb, _, ok := l.admitGPU(ctx, []string{"vram-gb-4"})
@@ -690,7 +663,7 @@ func TestGPUAdmissionFailSafeUsesLastKnownGPUs(t *testing.T) {
 // pinned to any GPU (-1).
 func TestGPUAdmissionFailSafeWithoutAnyReading(t *testing.T) {
 	l := New(&fakeSession{}, &recordingMinter{}, &recordingProvisioner{},
-		Config{GPUProbe: stubGPUProbe{err: errors.New("no nvidia-smi")}, Reserve: 20, SettleWindow: time.Millisecond, MaxRunners: 100})
+		Config{GPUProbe: stubGPUProbe{err: errors.New("no nvidia-smi")}, Reserve: 20, MaxRunners: 100})
 	gpu, _, _, _, ok := l.admitGPU(context.Background(), []string{"vram-gb-1"})
 	if !ok || gpu != -1 {
 		t.Fatalf("admitGPU on an idle listener = (gpu %d, %v), want (-1, true)", gpu, ok)
@@ -796,7 +769,7 @@ func TestGPUFailSafeRecoveryWaitsForUnpinnedJob(t *testing.T) {
 	probe := &switchGPUProbe{err: errors.New("no nvidia-smi")}
 	release := make(chan struct{})
 	l := New(&fakeSession{}, &recordingMinter{config: "jit"}, &recordingProvisioner{block: release},
-		Config{GPUProbe: probe, SettleWindow: time.Millisecond, MaxRunners: 2})
+		Config{GPUProbe: probe, MaxRunners: 2})
 	defer l.wg.Wait()
 	defer close(release)
 	stats := &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}

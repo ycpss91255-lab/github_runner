@@ -225,6 +225,12 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Admission no longer blocks the message loop** (#192): a job that does not
+  fit the reactive CPU/RAM budget or any GPU is now denied after one probe
+  and the listener keeps polling, instead of waiting inside admission while
+  an idle runner held the budget and no later message could free it. The
+  next message or empty poll re-probes and dispatches it. `Config.SettleWindow`
+  is removed.
 - **Orphan reaping works again** (#186): since #168 the listener unit set
   `HOME` to the runner home itself, so the SEC-3 guard (RUNNER_HOME must not
   equal HOME) refused every orphan sweep and stranded containers and `jit-*`

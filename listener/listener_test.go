@@ -31,6 +31,7 @@ type fakeSession struct {
 	checkContext   bool
 	getErr         error              // returned once messages are drained (a real transport error)
 	cancel         context.CancelFunc // if set, called when messages drain to end the loop via ctx
+	idleGate       <-chan struct{}    // if set, drained polls wait for it, then return empty messages until ctx ends (#192)
 	polledAfter    []int              // lastMessageID passed to each GetMessage
 	protocol       []string           // acquire and ack calls in order
 	closeErr       error
@@ -49,6 +50,19 @@ func (f *fakeSession) GetMessage(ctx context.Context, lastMessageID int, maxCapa
 	f.polledAfter = append(f.polledAfter, lastMessageID)
 	f.reportedCap = append(f.reportedCap, maxCapacity)
 	f.mu.Unlock()
+	if len(f.messages) == 0 && f.idleGate != nil {
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("failed to get next message: %w", ctx.Err())
+		case <-f.idleGate:
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("failed to get next message: %w", ctx.Err())
+		case <-time.After(5 * time.Millisecond):
+			return nil, nil
+		}
+	}
 	if len(f.messages) == 0 {
 		// A genuine transport error ends the loop with that error.
 		if f.getErr != nil {
@@ -1408,4 +1422,57 @@ func TestListenReturnsMintErrorAfterDispatchingEarlierAssignment(t *testing.T) {
 		}
 		l.releaseAssignment(name)
 	}
+}
+
+// #192: an idle runner holds the whole reactive budget, so the next dispatch is
+// denied. The message loop must still go back to GetMessage/AcquireJobs: only
+// later messages can start or finish jobs and free the budget.
+func TestRunKeepsPollingWhenAdmissionFull(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	acquired := make(chan struct{}, 1)
+	sess := &fakeSession{
+		messages: []*scaleset.RunnerScaleSetMessage{
+			msgWithAssigned(1, 1, assigned(1, "a")),
+			msgWithAssigned(2, 2, assigned(2, "b")),
+			{
+				MessageID:  3,
+				Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 2},
+				JobAvailableMessages: []*scaleset.JobAvailable{
+					{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 77}},
+				},
+			},
+		},
+		onAcquire: func(context.Context) error {
+			select {
+			case acquired <- struct{}{}:
+			default:
+			}
+			return nil
+		},
+		beforePoll: func(int) {},
+	}
+	// Idle runner "a" stays inside Provision and keeps its charge.
+	block := make(chan struct{})
+	prov := &recordingProvisioner{block: block}
+	// 2-core host, 10% reserve: budget 1.8 cores, so one 1-core runner fills it.
+	l := New(sess, &recordingMinter{config: "jit"}, prov, Config{
+		Image:      "img",
+		HostProbe:  stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 2, MemGB: 64}},
+		Reserve:    10,
+		MaxRunners: 100,
+	})
+	done := make(chan struct{})
+	go func() { _ = l.Listen(ctx); close(done) }()
+
+	select {
+	case <-acquired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("message loop stalled: AcquireJobs for the third message never ran while admission was full")
+	}
+	// Release the blocked Provision before waiting: Listen's shutdown waits
+	// for workers and Provision ignores ctx.
+	cancel()
+	close(block)
+	<-done
 }

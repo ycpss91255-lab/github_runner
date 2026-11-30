@@ -30,12 +30,6 @@ import (
 // a Reaper is configured but no interval is set.
 const defaultReapInterval = 5 * time.Minute
 
-// defaultSettleWindow is how long reactive admission waits before re-probing
-// when the host is at/over the reserve line (#163): long enough for a just-
-// started job to begin showing in the lagging loadavg, short enough not to stall
-// throughput. Overridable via Config.SettleWindow (tests use milliseconds).
-const defaultSettleWindow = 3 * time.Second
-
 // defaultPoolBound is the worker-pool ceiling used when no MaxRunners is
 // configured -- a sane, conservative concurrency default so an unconfigured
 // listener still bounds in-flight jobs rather than spawning unboundedly.
@@ -187,10 +181,6 @@ type Config struct {
 	// Zero falls back to defaultReservePercent (defaultVRAMReservePercent with
 	// a GPUProbe). Ignored when neither probe is set.
 	Reserve int
-	// SettleWindow is how long admission waits before re-probing when the host is
-	// at/over the reserve line (near-line serialization, #163). Zero falls back
-	// to defaultSettleWindow. Ignored when HostProbe is nil.
-	SettleWindow time.Duration
 	// Reaper, when set, sweeps orphaned containers on startup and on
 	// ReapInterval (#105), sparing the listener's currently-tracked jobs. Nil
 	// disables reaping.
@@ -261,12 +251,12 @@ type Listener struct {
 	last           atomic.Pointer[HostResources]
 
 	// Reactive live-admission (ADR-0005, #163): when probe is set, each job is
-	// admitted only while every resource keeps reserve headroom free; settle is
-	// how long admission waits before re-probing at/over the line. Nil probe =
+	// admitted only while every resource keeps reserve headroom free; a job that
+	// does not fit ends the reconcile round and is retried on the next message
+	// (#192). Nil probe =
 	// the fixed/device ceiling path (probe-less).
 	probe   HostProbe
 	reserve float64 // fraction in [0,1]; the per-resource headroom kept free
-	settle  time.Duration
 
 	// Shared-GPU admission (#180): gpuProbe reads per-GPU VRAM; committedVRAM
 	// sums, per GPU index, the GiB running jobs were charged at dispatch, and
@@ -304,10 +294,6 @@ func New(session Session, minter JITConfigMinter, prov Provisioner, cfg Config) 
 			reserve = max(reserve, float64(minVRAMReservePercent)/100)
 		}
 	}
-	settle := cfg.SettleWindow
-	if settle <= 0 {
-		settle = defaultSettleWindow
-	}
 	return &Listener{
 		session:       session,
 		minter:        minter,
@@ -319,7 +305,6 @@ func New(session Session, minter JITConfigMinter, prov Provisioner, cfg Config) 
 		gpuProbe:      cfg.GPUProbe,
 		committedVRAM: make(map[int]int64),
 		reserve:       reserve,
-		settle:        settle,
 		tracked:       make(map[string]int),
 		assigned:      make(map[string]struct{}),
 	}
@@ -875,28 +860,19 @@ func (l *Listener) reactiveCapacity(ctx context.Context) int {
 	return admitCount(h, l.committedSize(), l.reserve, l.bound)
 }
 
-// admitOne is the per-job reactive gate (#163): it blocks until admitting one
-// more job keeps every resource at/above the reserve, re-probing after a settle
-// window while the host is at/over the line (near-line serialization). It fails
-// safe -- a probe error admits (the semaphore ceiling is the backstop, and
-// stranding acquired work is worse than a brief over-admit). It returns false
-// only when the context is cancelled, so a shutdown never blocks on a full host.
+// admitOne is the per-job reactive gate (#163, #192): one probe, then it
+// reports whether admitting one more job keeps every resource at/above the
+// reserve. A job that does not fit is not admitted this round; the message loop
+// keeps polling and the next dispatch decision re-probes. It fails safe -- a
+// probe error admits (the semaphore ceiling is the backstop, and stranding
+// acquired work is worse than a brief over-admit).
 func (l *Listener) admitOne(ctx context.Context, cost jobSize) bool {
-	for {
-		h, err := l.probe.Probe(ctx)
-		if err != nil {
-			return true
-		}
-		l.last.Store(&h)
-		if admits(h, l.committedSize(), clampSize(h, cost, l.reserve), l.reserve) {
-			return true
-		}
-		select {
-		case <-time.After(l.settle):
-		case <-ctx.Done():
-			return false
-		}
+	h, err := l.probe.Probe(ctx)
+	if err != nil {
+		return true
 	}
+	l.last.Store(&h)
+	return admits(h, l.committedSize(), clampSize(h, cost, l.reserve), l.reserve)
 }
 
 // charge commits an admitted job's declared size, clamped to the latest
@@ -925,13 +901,12 @@ func (l *Listener) committedSize() jobSize {
 	return jobSize{cores: l.committedCores.Load(), gb: l.committedGB.Load()}
 }
 
-// admitGPU is the per-job shared-GPU gate (#180, ADR-0007): it blocks until a
-// GPU can take the job's declared VRAM (pickGPU), re-probing after the settle
-// window while none can, and returns the GPU index, device minor and GiB to
-// charge there, plus that card's total MiB (#185; 0 when not pinned). The total
-// is taken from the selected reading under the same lock, never looked up later
-// in a snapshot the capacity reporter may have replaced. It returns false only
-// when the context is cancelled.
+// admitGPU is the per-job shared-GPU gate (#180, ADR-0007, #192): one probe and
+// one pickGPU, returning the GPU index, device minor and GiB to charge there,
+// plus that card's total MiB (#185; 0 when not pinned). The total is taken from
+// the selected reading under the same lock, never looked up later in a snapshot
+// the capacity reporter may have replaced. It returns false when no GPU can
+// take the job's declared VRAM this round; the next dispatch decision re-probes.
 //
 // It fails safe when the probe errors: whole-GPU, one job per GPU, over the
 // last good GPU list (only a GPU with nothing committed takes a job, charged
@@ -940,35 +915,29 @@ func (l *Listener) committedSize() jobSize {
 // Run serializes dispatch, so only releases can change commitments between
 // this selection and chargeGPU.
 func (l *Listener) admitGPU(ctx context.Context, labels []string) (gpu, minor int, gb, totalMiB int64, ok bool) {
-	for {
-		want := int64(jobVRAM(labels, int(wholeGPU)))
-		gpus, err := l.gpuProbe.Probe(ctx)
-		l.vramMu.Lock()
-		if err == nil && len(gpus) > 0 {
-			l.lastGPUs = gpus
-		} else {
-			gpus, want = idleReadings(l.lastGPUs), wholeGPU
-		}
-		if l.committedVRAM[-1] == 0 {
-			switch {
-			case len(gpus) > 0:
-				selected, cost, fits := pickGPU(gpus, l.committedVRAM, want, l.reserve)
-				gpu, minor, gb, ok = selected.Index, selected.Minor, cost, fits
-				totalMiB = selected.TotalMiB
-			case l.inFlight.Load() == 0:
-				gpu, minor, ok = -1, -1, true
-			}
-		}
-		l.vramMu.Unlock()
-		if ok {
-			return gpu, minor, gb, totalMiB, true
-		}
-		select {
-		case <-time.After(l.settle):
-		case <-ctx.Done():
+	want := int64(jobVRAM(labels, int(wholeGPU)))
+	gpus, err := l.gpuProbe.Probe(ctx)
+	l.vramMu.Lock()
+	defer l.vramMu.Unlock()
+	if err == nil && len(gpus) > 0 {
+		l.lastGPUs = gpus
+	} else {
+		gpus, want = idleReadings(l.lastGPUs), wholeGPU
+	}
+	if l.committedVRAM[-1] != 0 {
+		return 0, 0, 0, 0, false
+	}
+	switch {
+	case len(gpus) > 0:
+		selected, cost, fits := pickGPU(gpus, l.committedVRAM, want, l.reserve)
+		if !fits {
 			return 0, 0, 0, 0, false
 		}
+		return selected.Index, selected.Minor, cost, selected.TotalMiB, true
+	case l.inFlight.Load() == 0:
+		return -1, -1, 0, 0, true
 	}
+	return 0, 0, 0, 0, false
 }
 
 // idleReadings returns the GPUs with their stale live usage dropped, for the
