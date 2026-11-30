@@ -104,5 +104,5 @@ the GPU it chose.**
   runners on one GPU); ADR-0005; ADR-0006; ADR-0002; ADR-0003.
 - `listener/gpuprobe.go` (`CommandGPUProbe`, `jobVRAM`, `vramBudget`,
   `pickGPU`, `gpuDevices`), `listener/listener.go` (`reconcile`, `admitGPU`,
-  `chargeGPU`, `releaseGPU`, `vramCapacity`), `listener/gpu-probe.sh`,
+  `vramCapacity`), `listener/ledger.go`, `listener/gpu-probe.sh`,
   `listener/provision-job.sh`, `lib/runner-container.sh`.

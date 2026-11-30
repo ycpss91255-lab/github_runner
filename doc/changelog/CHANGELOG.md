@@ -237,10 +237,14 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (same card for VRAM). A `JobStarted` for a runner the listener does not hold
   is logged and ignored. Until it arrives an idle runner holds the larger
   charge, so a mixed batch packs after the jobs start.
-  Every message envelope, with or without statistics, now retries admission;
-  an envelope's assignments are recorded before its started and completed
-  jobs are retired; and a GPU re-attribution clamps to the pinned card's own
-  budget even when a later probe omits that card.
+  Every message envelope, with or without statistics, now retries admission.
+  One `ledger` (`listener/ledger.go`) owns the charge lifecycle of every
+  runner: committed cores, GiB and VRAM are sums over the held runners, a
+  started or completed job id can never return to the known assignments, a
+  runner name already held is refused, an exit releases only its own record,
+  and a runner now gives up its charge before its assignment key can be
+  reused. A GPU re-attribution clamps to the budget stored for the pinned
+  card even when a later probe omits it.
 - **Orphan reaping works again** (#186): since #168 the listener unit set
   `HOME` to the runner home itself, so the SEC-3 guard (RUNNER_HOME must not
   equal HOME) refused every orphan sweep and stranded containers and `jit-*`

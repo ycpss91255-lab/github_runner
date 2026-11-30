@@ -123,7 +123,7 @@ func TestReconcileDispatchesAfterRelease(t *testing.T) {
 		Reserve:    10,
 		MaxRunners: 100,
 	})
-	l.committedCores.Store(1) // an idle runner holds the whole 1-core budget
+	idle := holdCharge(l, "idle", ledgerWorker{size: jobSize{cores: 1, gb: 4}, gpu: -1}) // an idle runner holds the whole 1-core budget
 	stats := &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}
 	if err := l.reconcile(context.Background(), stats, nil); err != nil {
 		t.Fatal(err)
@@ -131,7 +131,7 @@ func TestReconcileDispatchesAfterRelease(t *testing.T) {
 	if len(mnt.gotNames) != 0 {
 		t.Fatalf("minted %d runners while the budget was full", len(mnt.gotNames))
 	}
-	l.committedCores.Store(0)
+	l.ledger.exit("idle", idle)
 	if err := l.reconcile(context.Background(), stats, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -325,4 +325,40 @@ func TestJobStartedGPUCardMissingFromProbe(t *testing.T) {
 	if got := l.vramCommitted(0); got != 0 {
 		t.Errorf("card 0 committed after exit = %d, want 0", got)
 	}
+}
+
+// Review round 3: a worker must give up its charge record BEFORE its assignment
+// key becomes reusable, or a redelivery admitted in between mints a replacement
+// under the same JIT name that the old worker's exit then deletes (#192). The
+// record's lock is held so the exiting goroutine parks at that step; while it
+// is parked the assignment key must still be reserved.
+func TestAssignmentKeyHeldUntilWorkerRecordGone(t *testing.T) {
+	release := make(chan struct{})
+	l := New(&fakeSession{}, &recordingMinter{config: "jit"}, &recordingProvisioner{block: release}, Config{
+		Image:      "img",
+		HostProbe:  stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64}},
+		Reserve:    10,
+		MaxRunners: 100,
+	})
+	if err := l.reconcile(context.Background(), &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1}, []*scaleset.JobAssigned{assigned(1, "dup", "cpu-cores-1")}); err != nil {
+		t.Fatal(err)
+	}
+	reserved := func() bool {
+		l.assignedMu.Lock()
+		defer l.assignedMu.Unlock()
+		_, ok := l.assigned["dup"]
+		return ok
+	}
+	l.ledger.mu.Lock()
+	close(release)
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if !reserved() {
+			t.Error("assignment key was released while the worker record was still held")
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	l.ledger.mu.Unlock()
+	l.wg.Wait()
 }

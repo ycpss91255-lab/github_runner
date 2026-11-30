@@ -56,7 +56,7 @@ func TestReactiveCapacityFromHeadroom(t *testing.T) {
 	}
 	// Six cores committed: exactly one more one-core job fits.
 	nearLine := newL(stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 0.30, ResourceMem: 1.0}, Cores: 8, MemGB: 64}})
-	nearLine.committedCores.Store(6)
+	holdCharge(nearLine, "held", ledgerWorker{size: jobSize{cores: 6}, gpu: -1})
 	if got := nearLine.capacityFor(0); got != 1 {
 		t.Errorf("near-line capacity = %d, want 1", got)
 	}
@@ -667,14 +667,14 @@ func TestGPUAdmissionFailSafeUsesLastKnownGPUs(t *testing.T) {
 	if !ok || gpu != 0 || gb != 4 {
 		t.Fatalf("healthy admitGPU = (%d, %d, %v), want (0, 4, true)", gpu, gb, ok)
 	}
-	l.chargeGPU(gpu, gb)
+	first := holdCharge(l, "first", ledgerWorker{gpu: gpu, vramGB: gb})
 
 	p.set(nil, errors.New("nvidia-smi failed"))
 	gpu, _, gb, _, ok = l.admitGPU(ctx, []string{"vram-gb-1"})
 	if !ok || gpu != 1 || gb != 25 {
 		t.Fatalf("fail-safe admitGPU = (%d, %d, %v), want (1, 25, true): the empty GPU, whole", gpu, gb, ok)
 	}
-	l.chargeGPU(gpu, gb)
+	holdCharge(l, "second", ledgerWorker{gpu: gpu, vramGB: gb})
 
 	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancel()
@@ -682,7 +682,7 @@ func TestGPUAdmissionFailSafeUsesLastKnownGPUs(t *testing.T) {
 		t.Fatalf("fail-safe admitted (%d, %d) although every known GPU holds a job", gpu, gb)
 	}
 
-	l.releaseGPU(0, 4)
+	l.ledger.exit("first", first)
 	gpu, _, gb, _, ok = l.admitGPU(ctx, []string{"vram-gb-1"})
 	if !ok || gpu != 0 || gb != 25 {
 		t.Fatalf("fail-safe admitGPU after release = (%d, %d, %v), want (0, 25, true)", gpu, gb, ok)
@@ -762,7 +762,7 @@ func TestVRAMCapacity(t *testing.T) {
 		t.Errorf("two idle GPUs: capacity = %d, want 2", got)
 	}
 	full := newL(stubGPUProbe{gpus: two}, 100)
-	full.chargeGPU(0, 25)
+	holdCharge(full, "held", ledgerWorker{gpu: 0, vramGB: 25})
 	if got := full.capacityFor(1); got != 1 {
 		t.Errorf("one GPU full: capacity = %d, want 1", got)
 	}

@@ -80,6 +80,12 @@ while bash reads `/proc`.
   when none). `JobStarted` names the runner and the job it took; the charge
   becomes that job's declared size, clamped to the budget. A `JobStarted` for a
   runner the listener does not hold is logged and ignored.
+- One ledger owns the charge lifecycle (known assignment, runner charged,
+  started, exited). Committed totals are sums over the held runners, not
+  counters; a started or completed job id never returns to the known
+  assignments; a runner name already held is refused; an exit releases only
+  its own record. The result does not depend on the order these events
+  arrive in (#192).
 - The label set on every cpu scale set is part of the routing contract. A new
   `cpu-cores-<N>` value needs adding to `runner-types.yaml` and each host's
   scale set recreated before workflows use it.
