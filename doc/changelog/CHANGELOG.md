@@ -234,13 +234,16 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   known not-yet-started assignments (the default job when none; for a GPU
   host the largest VRAM declaration picks the card and is charged), and
   `JobStarted` replaces that charge with the started job's declaration
-  (same card for VRAM). A `JobStarted` for a runner the listener does not hold
-  is logged and ignored. Until it arrives an idle runner holds the larger
+  (same card for VRAM), matched by the JIT runner name, not by the assignment
+  the runner was minted for. A `JobStarted` for a runner the listener does not
+  hold leaves every charge unchanged and is logged; its job still leaves the
+  known assignments. Until it arrives an idle runner holds the larger
   charge, so a mixed batch packs after the jobs start.
   Every message envelope, with or without statistics, now retries admission.
   One `ledger` (`listener/ledger.go`) owns the charge lifecycle of every
   runner: committed cores, GiB and VRAM are sums over the held runners, a
-  started or completed job id can never return to the known assignments, a
+  started or completed job id cannot return to the known assignments while it
+  is among the most recent 4096 retired ids, a
   runner name already held is refused, an exit releases only its own record,
   and a runner now gives up its charge before its assignment key can be
   reused. A GPU re-attribution clamps to the budget stored for the pinned

@@ -111,7 +111,6 @@ func TestLedgerOrderInsensitive(t *testing.T) {
 	}
 }
 
-
 // Review round 3 (#192): when a later good probe omits the pinned card, the
 // ledger keeps the budget it stored for that card.
 func TestLedgerGPUBudgetStored(t *testing.T) {

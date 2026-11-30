@@ -7,8 +7,9 @@ import (
 )
 
 // retiredCap bounds how many started or completed job ids the ledger
-// remembers. A retired id only has to outlive the redelivery of its own
-// assignment, so the oldest are forgotten first.
+// remembers: the most recent retiredCap of them. A retired id only has to
+// outlive the redelivery of its own assignment, so the oldest are forgotten
+// first, and an assignment replayed after its id was forgotten is known again.
 const retiredCap = 4096
 
 // ledgerWorker is what one runner currently holds: a reactive size, or VRAM
@@ -17,9 +18,9 @@ type ledgerWorker struct {
 	token    uint64
 	size     jobSize
 	budget   jobSize // the host budget of the probe that admitted it; zero when none, kept so a re-attribution clamps to the same snapshot
-	gpu      int   // pinned GPU index, or -1 when not pinned
-	vramGB   int64 // GiB charged on gpu
-	totalMiB int64 // the pinned card's total VRAM, kept so a probe that omits the card cannot change a clamp
+	gpu      int     // pinned GPU index, or -1 when not pinned
+	vramGB   int64   // GiB charged on gpu
+	totalMiB int64   // the pinned card's total VRAM, kept so a probe that omits the card cannot change a clamp
 }
 
 // ledger owns the charge lifecycle of every runner (#192): a job becomes a
@@ -29,8 +30,9 @@ type ledgerWorker struct {
 // counters, so no order of these events can leave a total negative or
 // stranded:
 //
-//   - a started or completed job id is retired first, as a set, and a retired
-//     id can never re-enter the known assignments;
+//   - a started or completed job id is retired first, as a set, and while it
+//     is among the most recent retiredCap retired ids it cannot re-enter the
+//     known assignments;
 //   - a runner name already held is refused, so a redelivered assignment
 //     cannot overwrite a live record;
 //   - an exit removes a record only when it still carries the exiting
@@ -55,7 +57,9 @@ func newLedger() *ledger {
 // noteEnvelope applies one envelope's job events in a single critical
 // section: the started and completed ids are retired first, then only the
 // assignments not retired are recorded, whatever order the envelope listed
-// them in.
+// them in. A started job is retired whether or not this listener holds the
+// runner that took it: the job is no longer waiting for a runner, so it stops
+// sizing the next one. Charges are not touched here.
 func (g *ledger) noteEnvelope(assigned []*scaleset.JobAssigned, started []*scaleset.JobStarted, completed []*scaleset.JobCompleted) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

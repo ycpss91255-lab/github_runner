@@ -7,11 +7,11 @@
 package listener
 
 import (
-	"fmt"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -300,19 +300,19 @@ func New(session Session, minter JITConfigMinter, prov Provisioner, cfg Config) 
 		}
 	}
 	return &Listener{
-		session:       session,
-		minter:        minter,
-		prov:          prov,
-		cfg:           cfg,
-		bound:         bound,
-		sem:           make(chan struct{}, bound),
-		probe:         cfg.HostProbe,
-		gpuProbe:      cfg.GPUProbe,
-		ledger:        newLedger(),
-		nameStamp:     runnerNameStamp(),
-		reserve:       reserve,
-		tracked:       make(map[string]int),
-		assigned:      make(map[string]struct{}),
+		session:   session,
+		minter:    minter,
+		prov:      prov,
+		cfg:       cfg,
+		bound:     bound,
+		sem:       make(chan struct{}, bound),
+		probe:     cfg.HostProbe,
+		gpuProbe:  cfg.GPUProbe,
+		ledger:    newLedger(),
+		nameStamp: runnerNameStamp(),
+		reserve:   reserve,
+		tracked:   make(map[string]int),
+		assigned:  make(map[string]struct{}),
 	}
 }
 
@@ -344,8 +344,10 @@ func resolveBound(cfg Config) int {
 	return defaultPoolBound
 }
 
-// Listen advertises the resolved pool bound on every poll. It reconciles
-// assigned demand at startup, on messages with statistics, and on empty polls.
+// Listen advertises the resolved pool bound on every poll. It retries
+// admission at startup, on every message envelope and on empty polls, against
+// the latest statistics: an envelope without statistics (a JobStarted or
+// JobCompleted that frees budget) reuses the last ones it saw.
 // It acknowledges each envelope before acquiring its available jobs in one
 // bounded request, even during shutdown. New runners pass local admission before
 // minting and dispatch. Mint errors end Listen; provisioning failures are
@@ -412,7 +414,9 @@ func (l *Listener) Listen(ctx context.Context) (err error) {
 		}
 		lastMessageID = msg.MessageID
 		// The ledger applies the whole envelope at once, so a job assigned and
-		// started in one envelope is never left in the known set (#192).
+		// started in one envelope is never left in the known set (#192). A
+		// started job leaves the known set even when its runner is not one this
+		// listener holds; handleJobStarted then leaves every charge unchanged.
 		l.ledger.noteEnvelope(msg.JobAssignedMessages, msg.JobStartedMessages, msg.JobCompletedMessages)
 		l.handleJobStarted(msg.JobStartedMessages)
 		if err := l.acquire(ctx, msg.JobAvailableMessages); err != nil {
@@ -557,10 +561,10 @@ func (l *Listener) dispatch(ctx context.Context, stats *scaleset.RunnerScaleSetS
 			job.JobID = "runner-" + uuid.NewString()
 		}
 		// Charge only now, after the slot and the ctx check (#177), so a
-		// cancelled admission never holds a size or VRAM. The ledger refuses a
-		// runner name it already holds: a redelivered assignment is dropped
-		// here, uncharged, and admitted on a later round once the old runner
-		// has exited (#192).
+		// cancelled admission never holds a size or VRAM. A redelivered
+		// assignment never gets here while its first runner runs:
+		// reserveAssignment skips it above. Each dispatch mints a fresh runner
+		// name, so the ledger's refusal of a held name is only a guard (#192).
 		// The charge is the size admitOne admitted, with the budget of the same
 		// probe, never a later read of a snapshot another probe replaced.
 		runnerName := fmt.Sprintf("%s-%s%d", job.JobID, l.nameStamp, l.runnerSeq.Add(1))
@@ -913,7 +917,8 @@ func (l *Listener) admitOne(ctx context.Context, cost jobSize) (charge, budget j
 // really declared (#192): the runner was charged the largest known declaration
 // when it was minted. A GPU runner keeps its card and is clamped to the budget
 // the ledger stored for that card, never to the live probe list. A runner this
-// listener does not hold is ignored.
+// listener does not hold is logged and every charge is left unchanged; its job
+// has already left the known assignments (ledger.noteEnvelope).
 func (l *Listener) handleJobStarted(started []*scaleset.JobStarted) {
 	for _, js := range started {
 		if js == nil {

@@ -71,7 +71,10 @@ while bash reads `/proc`.
 - Workflows own their cost declaration. A job that under-declares still meets
   the loadavg check, so the host degrades rather than collapses.
 - A runner is minted for one assignment but GitHub may give it a different
-  queued job. Committed cores therefore match in total, not job by job.
+  queued job. Until `JobStarted` arrives, committed cores are a pessimistic
+  estimate (the largest known declaration per runner); after it, each runner
+  is charged the job it really took, matched by its JIT runner name, not by the
+  assignment it was minted for (#192).
 - Head-of-line: within one batch a large job that does not fit ends the round;
   later messages re-probe, so smaller jobs behind it start once it fits or the
   budget frees (#192).
@@ -79,11 +82,15 @@ while bash reads `/proc`.
   declared size among the known not-yet-started assignments (the default job
   when none). `JobStarted` names the runner and the job it took; the charge
   becomes that job's declared size, clamped to the budget. A `JobStarted` for a
-  runner the listener does not hold is logged and ignored.
+  runner the listener does not hold leaves every charge unchanged and is
+  logged; its job still leaves the known assignments, since it is no longer
+  waiting for a runner. A GPU runner keeps its card and is re-attributed
+  there, clamped to the budget stored for that card.
 - One ledger owns the charge lifecycle (known assignment, runner charged,
   started, exited). Committed totals are sums over the held runners, not
-  counters; a started or completed job id never returns to the known
-  assignments; a runner name already held is refused; an exit releases only
+  counters; a started or completed job id cannot return to the known
+  assignments while it is among the most recent 4096 retired ids (older ones
+  are forgotten, bounding memory); a runner name already held is refused; an exit releases only
   its own record. The result does not depend on the order these events
   arrive in (#192).
 - Each dispatch mints a runner name of its own (the job id plus a per-dispatch
