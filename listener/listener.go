@@ -287,9 +287,9 @@ type Listener struct {
 // workerCharge is what one runner currently holds: a reactive size, or VRAM on
 // a GPU.
 type workerCharge struct {
-	size   jobSize
-	gpu    int
-	vramGB int64
+	size     jobSize
+	gpu      int
+	vramGB   int64
 }
 
 // New wires a Session + JITConfigMinter + Provisioner + Config into a Listener.
@@ -424,16 +424,22 @@ func (l *Listener) Listen(ctx context.Context) (err error) {
 			return err
 		}
 		lastMessageID = msg.MessageID
+		// Record the envelope's assignments before retiring started and
+		// completed jobs, so a job assigned and started in one envelope is not
+		// left in the known set (#192).
+		l.noteAssigned(msg.JobAssignedMessages)
 		l.handleJobStarted(msg.JobStartedMessages)
 		l.handleJobCompleted(msg.JobCompletedMessages)
 		if err := l.acquire(ctx, msg.JobAvailableMessages); err != nil {
 			return err
 		}
+		// Every envelope retries admission: a JobStarted or JobCompleted frees
+		// budget even when it carries no fresh statistics (#192).
 		if msg.Statistics != nil {
 			latest = msg.Statistics
-			if err := l.reconcile(ctx, latest, msg.JobAssignedMessages); err != nil {
-				return err
-			}
+		}
+		if err := l.dispatch(ctx, latest, msg.JobAssignedMessages); err != nil {
+			return err
 		}
 	}
 }
@@ -482,6 +488,12 @@ func (l *Listener) releaseAssignment(rawJobID string) {
 // assignment can supply metadata for one of the new runners.
 func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSetStatistic, jobs []*scaleset.JobAssigned) error {
 	l.noteAssigned(jobs)
+	return l.dispatch(ctx, stats, jobs)
+}
+
+// dispatch mints runners for the shortfall against stats; the caller has
+// already recorded jobs as known.
+func (l *Listener) dispatch(ctx context.Context, stats *scaleset.RunnerScaleSetStatistic, jobs []*scaleset.JobAssigned) error {
 	if stats == nil {
 		return nil
 	}

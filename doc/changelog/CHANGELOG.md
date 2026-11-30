@@ -237,6 +237,9 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (same card for VRAM). A `JobStarted` for a runner the listener does not hold
   is logged and ignored. Until it arrives an idle runner holds the larger
   charge, so a mixed batch packs after the jobs start.
+  Every message envelope, with or without statistics, now retries admission;
+  an envelope's assignments are recorded before its started and completed
+  jobs are retired.
 - **Orphan reaping works again** (#186): since #168 the listener unit set
   `HOME` to the runner home itself, so the SEC-3 guard (RUNNER_HOME must not
   equal HOME) refused every orphan sweep and stranded containers and `jit-*`

@@ -214,3 +214,84 @@ func TestGPUMaxVRAMChargeAndJobStarted(t *testing.T) {
 		t.Errorf("after exit committed = (%d, %d), want (0, 0)", a, b)
 	}
 }
+
+// runUntilInFlight runs Listen over msgs with provisioning held, waits until
+// want runners are in flight, then calls check before releasing them.
+func runUntilInFlight(t *testing.T, l *Listener, sess *fakeSession, block chan struct{}, want int64, check func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sess.cancel = cancel
+	done := make(chan struct{})
+	go func() { _ = l.Listen(ctx); close(done) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for l.inFlight.Load() != want && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := l.inFlight.Load(); got != want {
+		t.Errorf("in flight = %d, want %d", got, want)
+	}
+	check()
+	close(block)
+	<-done
+}
+
+// Review round 2: an envelope that assigns a job and also reports it started or
+// completed must not leave the job in the known set, or its size inflates the
+// next runner's charge.
+func TestEnvelopeAssignedThenStartedNotKnown(t *testing.T) {
+	for name, retire := range map[string]func(m *scaleset.RunnerScaleSetMessage){
+		"started": func(m *scaleset.RunnerScaleSetMessage) {
+			js := &scaleset.JobStarted{RunnerName: "other"}
+			js.JobID = "big"
+			js.RequestLabels = []string{"cpu-cores-4"}
+			m.JobStartedMessages = []*scaleset.JobStarted{js}
+		},
+		"completed": func(m *scaleset.RunnerScaleSetMessage) {
+			jc := &scaleset.JobCompleted{}
+			jc.JobID = "big"
+			m.JobCompletedMessages = []*scaleset.JobCompleted{jc}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			block := make(chan struct{})
+			m := msgWithAssigned(1, 1, assigned(1, "big", "cpu-cores-4"))
+			retire(m)
+			sess := &fakeSession{messages: []*scaleset.RunnerScaleSetMessage{m}}
+			l := New(sess, &recordingMinter{config: "jit"}, &recordingProvisioner{block: block}, Config{
+				Image:      "img",
+				HostProbe:  stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64}},
+				Reserve:    10,
+				MaxRunners: 100,
+			})
+			runUntilInFlight(t, l, sess, block, 1, func() {
+				if got := l.committedSize(); got != defaultJob {
+					t.Errorf("committed = %+v, want the default job %+v (the retired job is not known)", got, defaultJob)
+				}
+			})
+		})
+	}
+}
+
+// Review round 2: a nonempty envelope without statistics (a JobStarted that
+// frees budget) must still retry admission against the last statistics.
+func TestEnvelopeWithoutStatsRetriesAdmission(t *testing.T) {
+	block := make(chan struct{})
+	started := &scaleset.JobStarted{RunnerName: "a"}
+	started.JobID = "a"
+	started.RequestLabels = []string{"cpu-cores-1"}
+	sess := &fakeSession{messages: []*scaleset.RunnerScaleSetMessage{
+		msgWithAssigned(1, 1, assigned(1, "a", "cpu-cores-4")),
+		msgWithAssigned(2, 2, assigned(2, "b", "cpu-cores-4")),
+		{MessageID: 3, JobStartedMessages: []*scaleset.JobStarted{started}},
+	}}
+	l := New(sess, &recordingMinter{config: "jit"}, &recordingProvisioner{block: block}, Config{
+		Image:      "img",
+		HostProbe:  stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 8, MemGB: 64}},
+		Reserve:    10,
+		MaxRunners: 100,
+	})
+	// Runner a holds 4 of 7 cores, so b (4 cores) is denied until a's charge
+	// drops to the 1 core it really declared.
+	runUntilInFlight(t, l, sess, block, 2, func() {})
+}
