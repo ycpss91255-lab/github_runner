@@ -218,12 +218,19 @@ func (p cancelOnProbe) Probe(context.Context) (HostResources, error) {
 // until release is closed, so a test can see which jobs were admitted together.
 func heldListen(t *testing.T, jobs ...*scaleset.JobAssigned) (*labelProbe, func()) {
 	t.Helper()
+	return heldListenMsgs(t, len(jobs), msgWithAssigned(1, len(jobs), jobs...))
+}
+
+// heldListenMsgs is heldListen over scripted messages; capacity bounds how many
+// started jobs the provisioner can queue.
+func heldListenMsgs(t *testing.T, capacity int, msgs ...*scaleset.RunnerScaleSetMessage) (*labelProbe, func()) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	sess := &fakeSession{
-		messages: []*scaleset.RunnerScaleSetMessage{msgWithAssigned(1, len(jobs), jobs...)},
+		messages: msgs,
 		cancel:   cancel,
 	}
-	prov := &labelProbe{started: make(chan string, len(jobs)), release: make(chan struct{})}
+	prov := &labelProbe{started: make(chan string, capacity), release: make(chan struct{})}
 	sess.idleGate = prov.release
 	l := New(sess, &recordingMinter{config: "jit"}, prov, Config{
 		Image:      "img",
@@ -285,12 +292,22 @@ func TestCoresAllJobsRunOneAtATime(t *testing.T) {
 	}
 }
 
-// Declared cores pack up to the budget: 4 + 2 fit in 7, a further 4 waits.
+// Declared cores pack up to the budget once JobStarted retires the larger
+// declarations (#192): runners are charged the largest known assignment (4
+// cores), so only one starts until the 4-core job has started; then the
+// runner for the 2-core job fits (4 + 2 of 7), and a further 4 does not.
 func TestDeclaredCoresPackUpToTheBudget(t *testing.T) {
-	prov, stop := heldListen(t,
-		assigned(1, "four", "cpu", "cpu-cores-4"),
-		assigned(2, "two", "cpu", "cpu-cores-2"),
-		assigned(3, "four-more", "cpu", "cpu-cores-4"),
+	prov, stop := heldListenMsgs(t, 3,
+		msgWithAssigned(1, 2,
+			assigned(1, "four", "cpu", "cpu-cores-4"),
+			assigned(2, "two", "cpu", "cpu-cores-2"),
+		),
+		&scaleset.RunnerScaleSetMessage{
+			MessageID:          2,
+			Statistics:         &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 2},
+			JobStartedMessages: startedMsg("four", "cpu", "cpu-cores-4"),
+		},
+		msgWithAssigned(3, 3, assigned(3, "four-more", "cpu", "cpu-cores-4")),
 	)
 	defer stop()
 	for i := 0; i < 2; i++ {
@@ -358,12 +375,18 @@ var gpuDevicesAll = []string{"/dev/nvidia0", "/dev/nvidia1", "/dev/nvidiactl", "
 // over the given GPUs (reserve 20) and returns the holding provisioner.
 func heldGPUListen(t *testing.T, gpus []GPU, jobs ...*scaleset.JobAssigned) (*gpuHoldProvisioner, func()) {
 	t.Helper()
+	return heldGPUListenMsgs(t, gpus, len(jobs), msgWithAssigned(1, len(jobs), jobs...))
+}
+
+// heldGPUListenMsgs is heldGPUListen over scripted messages.
+func heldGPUListenMsgs(t *testing.T, gpus []GPU, capacity int, msgs ...*scaleset.RunnerScaleSetMessage) (*gpuHoldProvisioner, func()) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	sess := &fakeSession{
-		messages: []*scaleset.RunnerScaleSetMessage{msgWithAssigned(1, len(jobs), jobs...)},
+		messages: msgs,
 		cancel:   cancel,
 	}
-	prov := &gpuHoldProvisioner{started: make(chan ProvisionRequest, len(jobs)), release: make(chan struct{})}
+	prov := &gpuHoldProvisioner{started: make(chan ProvisionRequest, capacity), release: make(chan struct{})}
 	sess.idleGate = prov.release
 	l := New(sess, &recordingMinter{config: "jit"}, prov, Config{
 		Image:      "img-gpu",
@@ -381,19 +404,26 @@ func heldGPUListen(t *testing.T, gpus []GPU, jobs ...*scaleset.JobAssigned) (*gp
 // Jobs whose declarations fit share one GPU: 8 + 8 of a 25 GiB budget run
 // together on GPU 0, and a further 16 waits.
 func TestVRAMJobsShareOneGPU(t *testing.T) {
-	prov, stop := heldGPUListen(t, []GPU{rtx5090(0, 0)},
-		assigned(1, "eight-a", "gpu", "vram-gb-8"),
-		assigned(2, "eight-b", "gpu", "vram-gb-8"),
-		assigned(3, "sixteen", "gpu", "vram-gb-16"),
+	stats := &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 3}
+	prov, stop := heldGPUListenMsgs(t, []GPU{rtx5090(0, 0)}, 3,
+		msgWithAssigned(1, 3,
+			assigned(1, "eight-a", "gpu", "vram-gb-8"),
+			assigned(2, "eight-b", "gpu", "vram-gb-8"),
+			assigned(3, "sixteen", "gpu", "vram-gb-16"),
+		),
+		&scaleset.RunnerScaleSetMessage{MessageID: 2, Statistics: stats, JobStartedMessages: startedMsg("eight-a", "gpu", "vram-gb-8")},
+		&scaleset.RunnerScaleSetMessage{MessageID: 3, Statistics: stats, JobStartedMessages: startedMsg("eight-b", "gpu", "vram-gb-8")},
 	)
 	defer stop()
+	// Runners are charged the largest known declaration (16, #192) and the
+	// JobStarted messages bring each down to its real 8.
 	for i := 0; i < 2; i++ {
 		req, ok := prov.next(t, 2*time.Second)
 		if !ok {
 			t.Fatalf("only %d of the 2 vram-gb-8 jobs that fit a 25 GiB budget started", i)
 		}
-		if req.GPU != 0 || req.VRAMGB != 8 {
-			t.Errorf("job %s pinned to GPU %d with %d GiB, want GPU 0 with 8", req.JobID, req.GPU, req.VRAMGB)
+		if req.GPU != 0 || req.VRAMGB != 16 {
+			t.Errorf("job %s pinned to GPU %d with %d GiB, want GPU 0 with the dispatch-time 16", req.JobID, req.GPU, req.VRAMGB)
 		}
 	}
 	if req, ok := prov.next(t, 150*time.Millisecond); ok {

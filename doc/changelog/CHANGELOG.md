@@ -230,7 +230,13 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and the listener keeps polling, instead of waiting inside admission while
   an idle runner held the budget and no later message could free it. The
   next message or empty poll re-probes and dispatches it. `Config.SettleWindow`
-  is removed.
+  is removed. A new runner is charged the largest size declared among the
+  known not-yet-started assignments (the default job when none; for a GPU
+  host the largest VRAM declaration picks the card and is charged), and
+  `JobStarted` replaces that charge with the started job's declaration
+  (same card for VRAM). A `JobStarted` for a runner the listener does not hold
+  is logged and ignored. Until it arrives an idle runner holds the larger
+  charge, so a mixed batch packs after the jobs start.
 - **Orphan reaping works again** (#186): since #168 the listener unit set
   `HOME` to the runner home itself, so the SEC-3 guard (RUNNER_HOME must not
   equal HOME) refused every orphan sweep and stranded containers and `jit-*`

@@ -272,6 +272,24 @@ type Listener struct {
 
 	assignedMu sync.Mutex
 	assigned   map[string]struct{} // raw JobIDs reserved for minting or provisioning
+
+	// workMu guards workers and known (#192). workers holds each in-flight
+	// runner's CURRENT charge by JIT runner name (the job id passed to Mint), so
+	// JobStarted can re-attribute it and exit releases what is held now. known
+	// holds the labels of every assignment seen and not yet started or
+	// completed: a runner is minted before GitHub says which job it takes, so it
+	// is charged the largest of these.
+	workMu  sync.Mutex
+	workers map[string]*workerCharge
+	known   map[string][]string
+}
+
+// workerCharge is what one runner currently holds: a reactive size, or VRAM on
+// a GPU.
+type workerCharge struct {
+	size   jobSize
+	gpu    int
+	vramGB int64
 }
 
 // New wires a Session + JITConfigMinter + Provisioner + Config into a Listener.
@@ -306,6 +324,8 @@ func New(session Session, minter JITConfigMinter, prov Provisioner, cfg Config) 
 		reserve:       reserve,
 		tracked:       make(map[string]int),
 		assigned:      make(map[string]struct{}),
+		workers:       make(map[string]*workerCharge),
+		known:         make(map[string][]string),
 	}
 }
 
@@ -404,6 +424,8 @@ func (l *Listener) Listen(ctx context.Context) (err error) {
 			return err
 		}
 		lastMessageID = msg.MessageID
+		l.handleJobStarted(msg.JobStartedMessages)
+		l.handleJobCompleted(msg.JobCompletedMessages)
 		if err := l.acquire(ctx, msg.JobAvailableMessages); err != nil {
 			return err
 		}
@@ -459,6 +481,7 @@ func (l *Listener) releaseAssignment(rawJobID string) {
 // through exit, including any time the runner spends waiting for a job. An
 // assignment can supply metadata for one of the new runners.
 func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSetStatistic, jobs []*scaleset.JobAssigned) error {
+	l.noteAssigned(jobs)
 	if stats == nil {
 		return nil
 	}
@@ -490,13 +513,11 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 		if ctx.Err() != nil {
 			return nil
 		}
-		// The size the next job declares (ADR-0006). A spare runner with no
-		// assignment yet runs whatever GitHub hands it, so it costs the default.
-		var labels []string
-		if len(pending) > 0 {
-			labels = pending[0].RequestLabels
-		}
-		cost := jobSizeOf(labels)
+		// The runner is minted before GitHub says which job it takes, so it is
+		// charged the largest declaration among the assignments known not to
+		// have started, the default when there is none (ADR-0006, #192).
+		// JobStarted corrects the charge once the real job is known.
+		cost, labelSets := l.knownCost()
 		if l.gpuProbe == nil && l.probe != nil && !l.admitOne(ctx, cost) {
 			return nil
 		}
@@ -515,7 +536,7 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 		gpu, minor, vramGB, vramTotalMiB := -1, -1, int64(0), int64(0)
 		if l.gpuProbe != nil {
 			var ok bool
-			gpu, minor, vramGB, vramTotalMiB, ok = l.admitGPU(ctx, labels)
+			gpu, minor, vramGB, vramTotalMiB, ok = l.admitGPU(ctx, labelSets...)
 			if !ok || ctx.Err() != nil {
 				<-l.sem
 				return nil
@@ -593,14 +614,14 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 		l.wg.Add(1)
 		l.inFlight.Add(1)
 		l.track(req.JobID)
-		go func(req assignedRequest, hasAssignment bool, charged jobSize) {
+		l.workMu.Lock()
+		l.workers[req.rawJobID] = &workerCharge{size: charged, gpu: gpu, vramGB: vramGB}
+		l.workMu.Unlock()
+		go func(req assignedRequest, hasAssignment bool) {
 			defer l.wg.Done()
 			defer l.inFlight.Add(-1)
 			defer func() { <-l.sem }()
-			defer l.release(charged)
-			if l.gpuProbe != nil {
-				defer l.releaseGPU(req.GPU, req.VRAMGB)
-			}
+			defer l.releaseWorker(req.rawJobID)
 			if hasAssignment {
 				defer l.releaseAssignment(req.rawJobID)
 			}
@@ -614,7 +635,7 @@ func (l *Listener) reconcile(ctx context.Context, stats *scaleset.RunnerScaleSet
 			if err != nil {
 				l.reportJobErr(req.ProvisionRequest, err)
 			}
-		}(req, hasAssignment, charged)
+		}(req, hasAssignment)
 	}
 	return nil
 }
@@ -889,6 +910,116 @@ func (l *Listener) charge(cost jobSize) jobSize {
 	return charged
 }
 
+// noteAssigned records the labels of assignments not yet started (#192).
+func (l *Listener) noteAssigned(jobs []*scaleset.JobAssigned) {
+	l.workMu.Lock()
+	defer l.workMu.Unlock()
+	for _, job := range jobs {
+		if job != nil {
+			l.known[job.JobID] = job.RequestLabels
+		}
+	}
+}
+
+// knownCost is the size a new runner is charged: the largest declared size
+// among the known not-yet-started assignments (defaultJob when none), plus
+// those assignments' label sets for the GPU gate.
+func (l *Listener) knownCost() (jobSize, [][]string) {
+	l.workMu.Lock()
+	defer l.workMu.Unlock()
+	if len(l.known) == 0 {
+		return defaultJob, nil
+	}
+	var cost jobSize
+	sets := make([][]string, 0, len(l.known))
+	for _, labels := range l.known {
+		s := jobSizeOf(labels)
+		cost.cores, cost.gb = max(cost.cores, s.cores), max(cost.gb, s.gb)
+		sets = append(sets, labels)
+	}
+	return cost, sets
+}
+
+// handleJobStarted re-attributes each started job's runner to the size the job
+// really declared (#192): the runner was charged the largest known declaration
+// when it was minted. A runner this listener does not hold is ignored.
+func (l *Listener) handleJobStarted(started []*scaleset.JobStarted) {
+	for _, js := range started {
+		if js == nil {
+			continue
+		}
+		l.workMu.Lock()
+		delete(l.known, js.JobID)
+		w, ok := l.workers[js.RunnerName]
+		if !ok {
+			l.workMu.Unlock()
+			log.Printf("job started on unknown runner %q: charge left unchanged", js.RunnerName)
+			continue
+		}
+		switch {
+		case l.gpuProbe != nil:
+			l.reattributeGPU(w, js.RequestLabels)
+		case l.probe != nil:
+			size := jobSizeOf(js.RequestLabels)
+			if h := l.last.Load(); h != nil {
+				size = clampSize(*h, size, l.reserve)
+			}
+			l.committedCores.Add(size.cores - w.size.cores)
+			l.committedGB.Add(size.gb - w.size.gb)
+			w.size = size
+		}
+		l.workMu.Unlock()
+	}
+}
+
+// reattributeGPU moves a pinned runner's VRAM charge to the started job's
+// declaration, on the same card. workMu is held.
+func (l *Listener) reattributeGPU(w *workerCharge, labels []string) {
+	if w.gpu < 0 {
+		return
+	}
+	l.vramMu.Lock()
+	defer l.vramMu.Unlock()
+	gb := int64(jobVRAM(labels, int(wholeGPU)))
+	for _, g := range l.lastGPUs {
+		if g.Index == w.gpu {
+			gb = min(gb, int64(vramBudget(g, l.reserve)))
+		}
+	}
+	l.committedVRAM[w.gpu] += gb - w.vramGB
+	if l.committedVRAM[w.gpu] <= 0 {
+		delete(l.committedVRAM, w.gpu)
+	}
+	w.vramGB = gb
+}
+
+// handleJobCompleted forgets assignments that finished without a runner of
+// ours seeing them start.
+func (l *Listener) handleJobCompleted(done []*scaleset.JobCompleted) {
+	l.workMu.Lock()
+	defer l.workMu.Unlock()
+	for _, jc := range done {
+		if jc != nil {
+			delete(l.known, jc.JobID)
+		}
+	}
+}
+
+// releaseWorker returns what a runner holds NOW when it exits.
+func (l *Listener) releaseWorker(name string) {
+	l.workMu.Lock()
+	w := l.workers[name]
+	delete(l.workers, name)
+	l.workMu.Unlock()
+	if w == nil {
+		return
+	}
+	l.release(w.size)
+	if l.gpuProbe != nil {
+		l.releaseGPU(w.gpu, w.vramGB)
+	}
+}
+
 // release returns a job's charged size when it exits or fails to start.
 func (l *Listener) release(charged jobSize) {
 	l.committedCores.Add(-charged.cores)
@@ -913,8 +1044,16 @@ func (l *Listener) committedSize() jobSize {
 // flight, and the unpinned job holds the host until it exits.
 // Run serializes dispatch, so only releases can change commitments between
 // this selection and chargeGPU.
-func (l *Listener) admitGPU(ctx context.Context, labels []string) (gpu, minor int, gb, totalMiB int64, ok bool) {
-	want := int64(jobVRAM(labels, int(wholeGPU)))
+func (l *Listener) admitGPU(ctx context.Context, labelSets ...[]string) (gpu, minor int, gb, totalMiB int64, ok bool) {
+	// The largest declaration among the label sets (#192); no set means a
+	// whole GPU.
+	want := int64(0)
+	for _, labels := range labelSets {
+		want = max(want, int64(jobVRAM(labels, int(wholeGPU))))
+	}
+	if want == 0 {
+		want = wholeGPU
+	}
 	gpus, err := l.gpuProbe.Probe(ctx)
 	l.vramMu.Lock()
 	defer l.vramMu.Unlock()
