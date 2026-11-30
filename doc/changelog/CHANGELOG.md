@@ -225,6 +225,34 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Admission no longer blocks the message loop** (#192): a job that does not
+  fit the reactive CPU/RAM budget or any GPU is now denied after one probe
+  and the listener keeps polling, instead of waiting inside admission while
+  an idle runner held the budget and no later message could free it. The
+  next message or empty poll re-probes and dispatches it. `Config.SettleWindow`
+  is removed. A new runner is charged the largest size declared among the
+  known not-yet-started assignments (the default job when none; for a GPU
+  host the largest VRAM declaration picks the card and is charged), and
+  `JobStarted` replaces that charge with the started job's declaration
+  (same card for VRAM), matched by the JIT runner name, not by the assignment
+  the runner was minted for. A `JobStarted` for a runner the listener does not
+  hold leaves every charge unchanged and is logged; its job still leaves the
+  known assignments. Until it arrives an idle runner holds the larger
+  charge, so a mixed batch packs after the jobs start.
+  Every message envelope, with or without statistics, now retries admission.
+  One `ledger` (`listener/ledger.go`) owns the charge lifecycle of every
+  runner: committed cores, GiB and VRAM are sums over the held runners, a
+  started or completed job id cannot return to the known assignments while it
+  is among the most recent 4096 retired ids, a
+  runner name already held is refused, an exit releases only its own record,
+  and a runner now gives up its charge before its assignment key can be
+  reused. A GPU re-attribution clamps to the budget stored for the pinned
+  card even when a later probe omits it. Every dispatch mints a runner name
+  of its own (the job id plus a per-dispatch suffix), so a delayed or
+  replayed `JobStarted` of an earlier runner cannot resize a replacement, and
+  a CPU runner is charged the size that passed admission, with the host
+  budget of that same probe kept for the later re-attribution, instead of a
+  later read of a probe snapshot the capacity reporter may have replaced.
 - **Orphan reaping works again** (#186): since #168 the listener unit set
   `HOME` to the runner home itself, so the SEC-3 guard (RUNNER_HOME must not
   equal HOME) refused every orphan sweep and stranded containers and `jit-*`

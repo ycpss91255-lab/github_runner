@@ -40,8 +40,10 @@ configured.**
   `(inFlight+1) * footprint`. MemAvailable is instantaneous, so memory is checked
   raw.
 - **Far vs near the line.** Far from the reserve, jobs are admitted freely (cheap
-  jobs and bursts sail through). Near it, admission serialises: admit one, wait a
-  short **settle window** (default 3s) for the reading to reflect it, re-probe.
+  jobs and bursts sail through). Near it, admission serialises: every dispatch
+  decision takes one probe, and a runner that does not fit ends the round
+  (#192). The message loop keeps polling and the next message or empty poll
+  re-probes.
   The near-line margin is not a separate tuned constant — it is one footprint
   wide, implicit in the admission arithmetic.
 - **Local admission and reporting.** `admitOne` checks headroom before each
@@ -52,8 +54,11 @@ configured.**
   gate is the real limiter. The operator cannot set it.
 - **Fail safe.** A probe error admits (the semaphore backstops; stranding
   acquired work is worse than a brief over-admit) and reports a conservative
-  local capacity estimate of 1. Context cancellation unblocks a
-  parked admission so shutdown never hangs on a full host.
+  local capacity estimate of 1. Admission never blocks the
+  message loop (#192), so shutdown cannot hang on a full host. A runner is
+  charged the largest declaration among the known not-yet-started assignments
+  (the default job when none), and `JobStarted` replaces that charge with the
+  started job's real declaration.
 - **Go decides, bash reads.** The admission decision lives in the Go listener
   (ADR-0003 already scopes "the concurrency pool / capacity" to Go). The host
   reading is a thin shell-out, `listener/host-probe.sh`, emitting `loadavg1 /
@@ -81,9 +86,11 @@ into device-count sizing with an explicit `mode: auto`.
 - The coarse `1/nproc` footprint can under-admit genuinely cheap jobs on
   small-core hosts (they are treated as ~one core each). A future measured /
   adaptive refinement can tighten the footprint; it is not load-bearing today.
-- There is a small settle latency near the line, by design (back-pressure). Real
-  waiting only happens when the host is actually full, where running more would
-  make every job slower.
+- Near the line a shortfall is retried on the next message or poll rather than
+  immediately (back-pressure). Not dispatching only happens when the host is
+  actually full, where running more would make every job slower.
+- An idle runner holds at most the largest known declaration until its
+  `JobStarted` arrives, so the host can briefly be over-reserved (#192).
 - A co-tenant that grows *after* admission can briefly cross the reserve; reactive
   admission corrects on the next decision, and ephemeral jobs finish and
   self-heal, so the breach is a tolerated transient.

@@ -31,6 +31,7 @@ type fakeSession struct {
 	checkContext   bool
 	getErr         error              // returned once messages are drained (a real transport error)
 	cancel         context.CancelFunc // if set, called when messages drain to end the loop via ctx
+	idleGate       <-chan struct{}    // if set, drained polls wait for it, then return empty messages until ctx ends (#192)
 	polledAfter    []int              // lastMessageID passed to each GetMessage
 	protocol       []string           // acquire and ack calls in order
 	closeErr       error
@@ -49,6 +50,19 @@ func (f *fakeSession) GetMessage(ctx context.Context, lastMessageID int, maxCapa
 	f.polledAfter = append(f.polledAfter, lastMessageID)
 	f.reportedCap = append(f.reportedCap, maxCapacity)
 	f.mu.Unlock()
+	if len(f.messages) == 0 && f.idleGate != nil {
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("failed to get next message: %w", ctx.Err())
+		case <-f.idleGate:
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("failed to get next message: %w", ctx.Err())
+		case <-time.After(5 * time.Millisecond):
+			return nil, nil
+		}
+	}
 	if len(f.messages) == 0 {
 		// A genuine transport error ends the loop with that error.
 		if f.getErr != nil {
@@ -1249,7 +1263,7 @@ func TestListenDeduplicatesInFlightRawJobID(t *testing.T) {
 			if err := l.Listen(context.Background()); !errors.Is(err, stop) {
 				t.Fatalf("Listen returned %v, want %v", err, stop)
 			}
-			if want := []string{jobID, siblingID, jobID}; !slices.Equal(minter.gotNames, want) {
+			if want, got := []string{jobID, siblingID, jobID}, jobsOfRunners(minter.gotNames); !slices.Equal(got, want) {
 				t.Errorf("Mint names = %q, want %q", minter.gotNames, want)
 			}
 			var provisioned []int64
@@ -1383,7 +1397,7 @@ func TestListenReturnsMintErrorAfterDispatchingEarlierAssignment(t *testing.T) {
 	minter := &recordingMinter{
 		config: "jit",
 		onMint: func(_ context.Context, name string) error {
-			if name == "failed" {
+			if jobOfRunner(name) == "failed" {
 				return mintErr
 			}
 			return nil
@@ -1395,7 +1409,7 @@ func TestListenReturnsMintErrorAfterDispatchingEarlierAssignment(t *testing.T) {
 	if err := l.Listen(context.Background()); !errors.Is(err, mintErr) {
 		t.Errorf("Listen returned %v, want %v", err, mintErr)
 	}
-	if got := minter.gotNames; !slices.Equal(got, []string{"first", "failed"}) {
+	if got := jobsOfRunners(minter.gotNames); !slices.Equal(got, []string{"first", "failed"}) {
 		t.Errorf("Mint names = %q, want [first failed]", got)
 	}
 	if len(prov.jobs) != 1 || prov.jobs[0].RequestID != 41 {
@@ -1408,4 +1422,68 @@ func TestListenReturnsMintErrorAfterDispatchingEarlierAssignment(t *testing.T) {
 		}
 		l.releaseAssignment(name)
 	}
+}
+
+// #192: an idle runner holds the whole reactive budget, so the next dispatch is
+// denied. The message loop must still go back to GetMessage/AcquireJobs: only
+// later messages can start or finish jobs and free the budget.
+func TestRunKeepsPollingWhenAdmissionFull(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	polledAfter3 := make(chan struct{}, 1)
+	sess := &fakeSession{
+		messages: []*scaleset.RunnerScaleSetMessage{
+			msgWithAssigned(1, 1, assigned(1, "a")),
+			msgWithAssigned(2, 2, assigned(2, "b")),
+			{
+				MessageID:  3,
+				Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 2},
+				JobAvailableMessages: []*scaleset.JobAvailable{
+					{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 77}},
+				},
+			},
+		},
+		// The poll after message 3 runs only once its acquire and dispatch are done.
+		beforePoll: func(last int) {
+			if last == 3 {
+				select {
+				case polledAfter3 <- struct{}{}:
+				default:
+				}
+			}
+		},
+	}
+	// Idle runner "a" stays inside Provision and keeps its charge.
+	block := make(chan struct{})
+	prov := &recordingProvisioner{block: block}
+	mnt := &recordingMinter{config: "jit"}
+	// 2-core host, 10% reserve: budget 1 core, so one 1-core runner fills it.
+	l := New(sess, mnt, prov, Config{
+		Image:      "img",
+		HostProbe:  stubProbe{res: HostResources{Free: map[Resource]float64{ResourceCPU: 1.0, ResourceMem: 1.0}, Cores: 2, MemGB: 64}},
+		Reserve:    10,
+		MaxRunners: 100,
+	})
+	done := make(chan struct{})
+	go func() { _ = l.Listen(ctx); close(done) }()
+
+	select {
+	case <-polledAfter3:
+	case <-time.After(2 * time.Second):
+		t.Fatal("message loop stalled: it never polled again after the third message while admission was full")
+	}
+	if got := sess.acquiredReqIDs; len(got) != 1 || len(got[0]) != 1 || got[0][0] != 77 {
+		t.Errorf("acquired %v, want [[77]]", got)
+	}
+	if got := jobsOfRunners(mnt.gotNames); !slices.Equal(got, []string{"a"}) {
+		t.Errorf("minted runners for %q, want only [a]: b must be denied while a holds the budget", got)
+	}
+	if got := l.committedSize().cores; got != 1 {
+		t.Errorf("committed cores = %d, want 1 held by runner a", got)
+	}
+	// Release the blocked Provision before waiting: Listen's shutdown waits
+	// for workers and Provision ignores ctx.
+	cancel()
+	close(block)
+	<-done
 }

@@ -230,10 +230,10 @@ func TestListenerRefusesUnsafeSocketJobIDs(t *testing.T) {
 			}
 			var mintedSafe, provisionedSafe bool
 			for _, setting := range *minted {
-				if setting.Name == id || setting.Name == canonicalJobID(id) {
+				if jobOfRunner(setting.Name) == id || jobOfRunner(setting.Name) == canonicalJobID(id) {
 					t.Errorf("minted unsafe job %q", id)
 				}
-				mintedSafe = mintedSafe || setting.Name == "safe-next"
+				mintedSafe = mintedSafe || jobOfRunner(setting.Name) == "safe-next"
 			}
 			for _, job := range prov.jobs {
 				if job.RequestID == 1 {

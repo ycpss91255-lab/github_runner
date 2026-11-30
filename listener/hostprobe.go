@@ -215,6 +215,11 @@ func clampSize(h HostResources, size jobSize, reserve float64) jobSize {
 	}
 }
 
+// budgetOf is the host's whole budget in the unit jobs declare.
+func budgetOf(h HostResources, reserve float64) jobSize {
+	return jobSize{cores: int64(coreBudget(h, reserve)), gb: int64(memBudget(h, reserve))}
+}
+
 // admits reports whether a job of the given size may start beside what is
 // already committed to running jobs. Its cores and GiB must each fit their
 // budget, CPU free from loadavg must still keep the reserve (load the listener
@@ -231,8 +236,8 @@ func admits(h HostResources, committed, cost jobSize, reserve float64) bool {
 
 // admitCount returns how many ADDITIONAL default-size jobs fit now, clamped to
 // ceiling. A job's declared size is only known once GitHub assigns it, so the
-// capacity advertised ahead of that assumes defaultJob; a larger job waits in
-// admitOne until it fits.
+// capacity advertised ahead of that assumes defaultJob; a larger job is not
+// admitted that round and is retried on the next message.
 func admitCount(h HostResources, committed jobSize, reserve float64, ceiling int) int {
 	cost := clampSize(h, defaultJob, reserve)
 	n := 0
