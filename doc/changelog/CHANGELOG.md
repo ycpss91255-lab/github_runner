@@ -225,6 +225,13 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`status.sh` no longer reports a false `gate-WEAK` when a GitHub API call
+  fails** (#205): `gh api` prints the HTTP error body to stdout before it exits
+  non-zero, and `github_fork_pr_approval_policy` / `github_public_dispatch_status`
+  passed that body through. Both now return an empty string on any failure, so
+  the APPROVAL-GATE column shows `n/a`. `github_runner_status` also no longer
+  prints `gh`'s error message into the table.
+
 - **Admission no longer blocks the message loop** (#192): a job that does not
   fit the reactive CPU/RAM budget or any GPU is now denied after one probe
   and the listener keeps polling, instead of waiting inside admission while

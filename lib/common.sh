@@ -288,8 +288,12 @@ enable_public_repos_dispatch() {
 # public-ok / public-BLOCKED / n/a). Both spell the runner-group-1 endpoint
 # here so the _gh seam stays the single GitHub mock point.
 github_public_dispatch_status() {
-  _gh api "/orgs/$1/actions/runner-groups/1" \
-    --jq '.allows_public_repositories' 2>/dev/null || echo ""
+  # gh prints the HTTP error body to stdout before failing, so keep the output
+  # only when the call succeeded (#205).
+  local out
+  out=$(_gh api "/orgs/$1/actions/runner-groups/1" \
+    --jq '.allows_public_repositories' 2>/dev/null) || out=""
+  printf '%s\n' "${out}"
 }
 
 # Read the org's fork-PR contributor approval policy -- the gate that decides
@@ -300,8 +304,11 @@ github_public_dispatch_status() {
 # dispatch is enabled (enable_public_repos_dispatch). Echoes the policy string,
 # or empty on any API error. Single _gh seam. #48.
 github_fork_pr_approval_policy() {
-  _gh api "/orgs/$1/actions/permissions/fork-pr-contributor-approval" \
-    --jq '.approval_policy' 2>/dev/null || echo ""
+  # Same error-body rule as github_public_dispatch_status (#205).
+  local out
+  out=$(_gh api "/orgs/$1/actions/permissions/fork-pr-contributor-approval" \
+    --jq '.approval_policy' 2>/dev/null) || out=""
+  printf '%s\n' "${out}"
 }
 
 # True when the org's fork-PR approval gate is set to the safe policy, i.e.
@@ -457,8 +464,10 @@ runner_api_base() {
 # reports what GitHub said.
 github_runner_status() {
   local base=$1 name=$2 out
+  # stderr is dropped: a failed lookup is reported as exit 1 (status.sh shows
+  # n/a), not as gh's raw message mid-table (#205).
   out=$(_gh api "${base}" \
-    --jq "[.runners[] | select(.name==\"${name}\") | .status + \"\t\" + ([.labels[].name] | join(\",\"))][0] // empty") \
+    --jq "[.runners[] | select(.name==\"${name}\") | .status + \"\t\" + ([.labels[].name] | join(\",\"))][0] // empty" 2>/dev/null) \
     || return 1
   [[ -z ${out} ]] && return 2
   printf '%s\n' "${out}"
