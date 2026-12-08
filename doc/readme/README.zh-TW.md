@@ -96,7 +96,7 @@ org 在全文只是具體範例(作者自己跑的 org),並未寫死綁定。
 | `script/configure.sh` | 產生／更新 `${RUNNER_HOME}/setup.conf`。`--labels <csv>` 設定新註冊 runner 的 labels；無參數則印出目前生效的設定 |
 | `script/set-labels.sh` | 透過 GitHub API 即時改既有 runner 的 labels（免 remove + 重新註冊）。用法：`org <org> <csv>` 或 `repo <owner> <repo> <csv>` |
 | `script/remove-runner.sh` | 取消註冊 + uninstall systemd service + 刪目錄。預設 prompt 確認，`--yes` 跳過，`--dry-run` 預覽 |
-| `script/status.sh` | 列出所有 registered runner 的本地與 GitHub 端狀態，以及目前的 labels。`-w`/`--watch` 持續刷新（`-i`/`--interval` 設定間隔，預設 5 秒），以列為單位高亮差異；`--no-color` 關閉顏色 |
+| `script/status.sh` | 列出所有 registered runner 的本地與 GitHub 端狀態，以及目前的 labels。`-w`/`--watch` 持續刷新（`-i`/`--interval` 設定間隔，預設 5 秒），以列為單位高亮差異；`--no-color` 關閉顏色。LISTENERS 表列出每個 scale-set listener type 的狀態（`up` / `paused` / `down`）與正在跑的 job 數，預設看本機，`--host` / `--hosts-file` 可透過 ssh 一次看多台（主機清單請放在 repo 外） |
 | `script/update.sh` | 解析 actions/runner 最新 release（或 `RUNNER_VERSION=...` 指定，與 init 相同的 fallback），cache 不存在則下載，再把新版的 versioned runner 檔案 seed 到各 runner 目錄（既有檔案保留原狀）；runner 會在下次連線時透過正常的 self-update 接手新版本。保留 config |
 | `script/uninstall.sh` | `script/init.sh` 的對等：把此 checkout 註冊過的 runner 全部拆掉 + 刪 tarball cache。預設 prompt 確認，`--yes` 跳過，`--dry-run` 預覽。**不**動 org runner-group flag、**不**刪 checkout 本身（詳見 #11） |
 | `script/cleanup.sh` | 清掉 GitHub 自動升級循環留下的占空間殘料：陳舊 `bin.X` / `externals.X` 版本目錄、`${RUNNER_HOME}/.bin/` 內的舊版 tarball、`_work/_update*` 殘留、過期的 `_diag/*.log`。可安全排程，**不**動 registration state、進行中的 job 目錄。預設 prompt 確認,`--yes` 跳過,`--dry-run` 預覽。選用 `--work-caches` 會額外修剪**閒置** runner 的 `_work/_tool` / `_work/_actions` 舊 cache 項目(正在跑 job 的 runner 會跳過;需要 `pgrep`) |
