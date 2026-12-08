@@ -130,3 +130,24 @@ setup() {
   [ "${status}" -eq 0 ]
   [ -z "${output}" ]
 }
+
+# Real gh prints the HTTP error body to STDOUT (unfiltered by --jq) before it
+# exits non-zero, so a helper that only appends "" on failure leaks the body.
+GH_404_BODY='{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}'
+
+@test "github_public_dispatch_status yields empty string when gh prints an error body and fails" {
+  run bash -c "source '${LIB}'; _gh() { printf '%s\\n' '${GH_404_BODY}'; return 1; }; github_public_dispatch_status myorg"
+  [ "${status}" -eq 0 ]
+  [ -z "${output}" ]
+}
+
+@test "github_fork_pr_approval_policy yields empty string when gh prints an error body and fails" {
+  run bash -c "source '${LIB}'; _gh() { printf '%s\\n' '${GH_404_BODY}'; return 1; }; github_fork_pr_approval_policy myorg"
+  [ "${status}" -eq 0 ]
+  [ -z "${output}" ]
+}
+
+@test "github_runner_status keeps gh's error message off stderr and still returns 1" {
+  run bash -c "source '${LIB}'; _gh() { echo 'gh: Not Found (HTTP 404)' >&2; printf '%s\\n' '${GH_404_BODY}'; return 1; }; github_runner_status /orgs/myorg/actions/runners r 2>&1 >/dev/null; echo \"rc=\${PIPESTATUS[0]}\""
+  [ "${output}" = "rc=1" ]
+}
