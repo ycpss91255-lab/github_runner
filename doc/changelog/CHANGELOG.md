@@ -8,6 +8,15 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`status.sh` shows scale-set listener state** (#207): a LISTENERS table
+  lists each configured listener type (`${LISTENER_ETC}/<type>.env`) as `up`,
+  `paused` (stopped and disabled/masked on purpose) or `down` (stopped while
+  enabled), with its running job count. `--host TARGET` (repeatable) and
+  `--hosts-file FILE` (or `STATUS_HOSTS_FILE`) probe other hosts over ssh in
+  parallel; an unreachable host shows `unreachable`. `--check` also fails on a
+  `down` listener or an unreachable host. The state comes from systemd, not
+  GitHub, which does not list idle scale-set listeners. `--json` is unchanged.
+
 - **The charged VRAM reaches the gpu job container** (#185): the container
   engine argv carries `RUNNER_VRAM_GB` (the charged GiB, or `unknown` for an
   unpinned fail-safe job) and `RUNNER_VRAM_TOTAL_GB` (the card GiB) when set.
