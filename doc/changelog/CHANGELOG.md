@@ -234,6 +234,14 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Shared-GPU admission works again on nvidia-smi 610** (#210): that
+  release dropped the `minor_number` query field, so `gpu-probe.sh` failed on
+  every call and the gpu listener fell back to one job per GPU, leaving
+  `vram-gb-*` jobs queued on an idle card. The probe now queries `pci.bus_id`
+  and reads the device minor from `/proc/driver/nvidia/gpus/<bus>/information`.
+  A GPU without a readable minor still fails the whole probe (whole-GPU
+  fallback). Redeploy the listener scripts to pick it up.
+
 - **`status.sh` no longer reports a false `gate-WEAK` when a GitHub API call
   fails** (#205): `gh api` prints the HTTP error body to stdout before it exits
   non-zero, and `github_fork_pr_approval_policy` / `github_public_dispatch_status`
