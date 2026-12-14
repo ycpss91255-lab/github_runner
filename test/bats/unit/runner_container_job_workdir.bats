@@ -31,6 +31,7 @@ block_host_rm() {
 #!/usr/bin/env bash
 for arg; do
   if [[ "${arg}" == "${JOB_DIR}" && -f "${JOB_DIR}/locked" ]]; then
+    printf "rm: cannot remove '%s/locked': Permission denied\n" "${JOB_DIR}" >&2
     exit 1
   fi
 done
@@ -110,6 +111,14 @@ assert_purge_argv() {
   [ "${status}" -eq 0 ]
   assert_purge_argv job-image
   [ ! -e "${JOB_DIR}" ]
+}
+
+@test "runner_workdir_purge keeps the expected first host rm failure out of the log (#213)" {
+  block_host_rm
+  run runner_workdir_purge "${JOB_DIR}" job-image
+  [ "${status}" -eq 0 ]
+  [ ! -e "${JOB_DIR}" ]
+  [[ "${output}" != *"cannot remove"* ]]
 }
 
 @test "runner_workdir_purge remains best effort with an empty image and skips the CLI" {

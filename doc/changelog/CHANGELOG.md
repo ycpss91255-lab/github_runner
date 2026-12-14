@@ -234,6 +234,12 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Workdir purge no longer floods the listener log** (#213): the first host
+  `rm -rf` of a job workdir is expected to fail on files the job wrote as root,
+  and its per-file `Permission denied` lines are now discarded. The image-based
+  fallback still removes them, and a directory that really survives is still
+  reported as `purge: unable to remove work directory`.
+
 - **Shared-GPU admission works again on nvidia-smi 610** (#210): that
   release dropped the `minor_number` query field, so `gpu-probe.sh` failed on
   every call and the gpu listener fell back to one job per GPU, leaving
