@@ -352,9 +352,12 @@ runner_container_run() {
 # runner_workdir_purge <dir> [image]
 # Try host removal first. Use the runner image to delete protected entries
 # when available. The unprivileged host user then removes the directory itself.
+# The first host rm is expected to fail on entries a root job wrote, so its
+# per-file errors stay out of the log (#213); a real leftover is still reported
+# by the final check below.
 runner_workdir_purge() {
   local dir=$1 image=${2:-} cli
-  rm -rf -- "${dir}" || :
+  rm -rf -- "${dir}" 2>/dev/null || :
   # Only mount a real directory with a safe volume source. Legacy temp paths
   # can contain characters that Docker interprets as volume spec separators.
   if [[ -d "${dir}" && ! -L "${dir}" && "${dir}" != *:* && -n "${image}" ]] &&
