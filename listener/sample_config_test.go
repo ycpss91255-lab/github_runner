@@ -118,7 +118,7 @@ func TestGPUTypeListsVRAMLabels(t *testing.T) {
 		for _, l := range rt.Labels {
 			have[l] = true
 		}
-		for _, v := range []string{"1", "2", "4", "8", "16", "32", "64", "128", "all"} {
+		for _, v := range []string{"1", "2", "4", "8", "12", "16", "32", "64", "128", "all"} {
 			if !have["vram-gb-"+v] {
 				t.Errorf("gpu labels %v miss vram-gb-%s", rt.Labels, v)
 			}
