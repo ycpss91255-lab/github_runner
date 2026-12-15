@@ -31,7 +31,7 @@ the GPU it chose.**
 - **Mode.** A runner type opts in with `concurrency: mode: vram`. Its
   `reserve` defaults to 20 and is upward-only with a floor of 20, stricter
   than the cpu default and floor of 10. `mode: auto` stays valid.
-- **Label.** `vram-gb-<N>` (1, 2, 4 ... 64, 128) or `vram-gb-all`, matched
+- **Label.** `vram-gb-<N>` (1, 2, 4, 8, 12, 16 ... 64, 128) or `vram-gb-all`, matched
   case-insensitively. When several labels are set, the largest wins. A job
   without a VRAM label keeps the whole GPU. An N above a GPU's budget takes
   that whole GPU.

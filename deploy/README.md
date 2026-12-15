@@ -273,7 +273,7 @@ runs-on: [self-hosted, linux, x64, gpu, vram-gb-all]   # the whole GPU
 runs-on: [self-hosted, linux, x64, gpu]                # no label: the whole GPU
 ```
 
-The supported values are 1, 2, 4, 8, 16, 32, 64, 128 and `all`. Labels
+The supported values are 1, 2, 4, 8, 12, 16, 32, 64, 128 and `all`. Labels
 are case-insensitive. When several labels are set, the largest wins. Jobs
 without a VRAM label hold an entire GPU. Each GPU has a budget of `floor(vram_gib * (1 - reserve / 100))`
 GiB (25 on an RTX 5090, 12 on an RTX 2000 Ada, at the default reserve of 20,

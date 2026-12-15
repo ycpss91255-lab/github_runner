@@ -102,7 +102,7 @@ runner_types:
     # runner_group: ci-<host>
     # Every vram-gb-* value a job may declare must be a scale-set label, since
     # a job's runs-on labels must all be on the scale set.
-    labels: [self-hosted, linux, x64, gpu, cuda, vram-gb-1, vram-gb-2, vram-gb-4, vram-gb-8, vram-gb-16, vram-gb-32, vram-gb-64, vram-gb-128, vram-gb-all]
+    labels: [self-hosted, linux, x64, gpu, cuda, vram-gb-1, vram-gb-2, vram-gb-4, vram-gb-8, vram-gb-12, vram-gb-16, vram-gb-32, vram-gb-64, vram-gb-128, vram-gb-all]
     # Self-built GPU image (#121): the CUDA/device stack layered on the SEC-5
     # base (images/runner-gpu.Dockerfile -> images/runner-base.Dockerfile, whose
     # runner tarball passed verify_runner_tarball before being baked in). It

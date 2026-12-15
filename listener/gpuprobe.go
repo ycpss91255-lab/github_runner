@@ -120,7 +120,7 @@ func jobVRAM(labels []string, budget int) int {
 		switch value {
 		case "all":
 			return budget
-		case "1", "2", "4", "8", "16", "32", "64", "128":
+		case "1", "2", "4", "8", "12", "16", "32", "64", "128":
 			gb, _ := strconv.Atoi(value)
 			largest = max(largest, gb)
 		}
