@@ -8,6 +8,10 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`vram-gb-12` label** (#215): a gpu job can declare 12 GiB, between 8
+  and 16. Two such jobs fit an RTX 5090's 25 GiB budget together, where two
+  `vram-gb-16` jobs did not. The gpu sample lists it; a live scale set needs
+  its labels synced (`scaleset-admin sync-labels`) before jobs can use it.
 - **`status.sh` shows scale-set listener state** (#207): a LISTENERS table
   lists each configured listener type (`${LISTENER_ETC}/<type>.env`) as `up`,
   `paused` (stopped and disabled/masked on purpose) or `down` (stopped while
